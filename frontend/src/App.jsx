@@ -1,71 +1,441 @@
 import { useEffect, useState } from "react";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+
 const HISTORIQUE_KEY = "x_exam_historique";
 const ACCESS_TOKEN_KEY = "x_exam_access_token";
 const REFRESH_TOKEN_KEY = "x_exam_refresh_token";
 
+const CONSIGNE =
+  "Lisez bien avant de faire votre choix car aucune réponse ne peut être ni modifiée ni annulée";
+
+const LETTRES = ["A", "B", "C", "D"];
+const CLASSES = ["6e", "5e", "4e", "3e", "2nde", "1ère", "Terminale"];
+const CLASSES_LYCEE = ["2nde", "1ère", "Terminale"];
+
+/* ------------------------------------------------------------------ */
+/* Utilitaires                                                         */
+/* ------------------------------------------------------------------ */
+
+const possede = (objet, cle) =>
+  Object.prototype.hasOwnProperty.call(objet, cle);
+
+/**
+ * Convertit n'importe quelle valeur en texte affichable.
+ * Évite l'affichage de « [object Object] » (erreurs de validation FastAPI,
+ * réponses renvoyées sous forme d'objet, etc.).
+ */
+function texte(valeur) {
+  if (valeur === null || valeur === undefined) return "";
+  if (typeof valeur === "string") return valeur;
+  if (typeof valeur === "number" || typeof valeur === "boolean")
+    return String(valeur);
+  if (Array.isArray(valeur))
+    return valeur.map(texte).filter(Boolean).join(" ; ");
+  if (typeof valeur === "object") {
+    const champs = [
+      "msg",
+      "message",
+      "detail",
+      "texte",
+      "text",
+      "libelle",
+      "label",
+      "valeur",
+      "value",
+    ];
+    for (const champ of champs) {
+      if (valeur[champ] !== undefined && valeur[champ] !== null) {
+        return texte(valeur[champ]);
+      }
+    }
+    try {
+      return JSON.stringify(valeur);
+    } catch {
+      return "";
+    }
+  }
+  return String(valeur);
+}
+
+function messageErreur(data, defaut) {
+  return texte(data?.detail ?? data?.message) || defaut;
+}
+
+/** Correspondance entre les numéros / mots et les lettres de réponse. */
+const NUMEROS_VERS_LETTRES = {
+  "1": "A",
+  UN: "A",
+  ONE: "A",
+  "2": "B",
+  DEUX: "B",
+  TWO: "B",
+  "3": "C",
+  TROIS: "C",
+  THREE: "C",
+  "4": "D",
+  QUATRE: "D",
+  FOUR: "D",
+};
+
+/** Normalise une réponse en lettre : "A", "B", "C" ou "D". */
+function lettre(valeur) {
+  let v = valeur;
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    v = v.lettre ?? v.option ?? v.reponse ?? v.valeur ?? v.value ?? v.choix;
+  }
+  const brut = texte(v).trim().toUpperCase();
+  if (possede(NUMEROS_VERS_LETTRES, brut)) return NUMEROS_VERS_LETTRES[brut];
+  const m = brut.match(/^(?:OPTION[_ ]?)?([A-D])\b/);
+  return m ? m[1] : brut;
+}
+
+function obtenirPourcentage(res) {
+  if (!res) return null;
+  if (res.pourcentage !== undefined && res.pourcentage !== null) {
+    return Math.round(Number(res.pourcentage));
+  }
+  if (res.score !== undefined && res.total_questions) {
+    return Math.round((res.score / res.total_questions) * 100);
+  }
+  return null;
+}
+
+function couleurScore(p) {
+  if (p >= 70) return "var(--ok)";
+  if (p >= 50) return "var(--or)";
+  return "var(--ko)";
+}
+
+/**
+ * Associe chaque énoncé à la réponse choisie, à la bonne réponse,
+ * au texte des options et à l'explication.
+ */
+function construireCorrections(items, choix, resultat, cleId) {
+  const liste = Array.isArray(resultat?.corrections)
+    ? resultat.corrections
+    : Array.isArray(resultat?.details)
+    ? resultat.details
+    : [];
+
+  return items.map((item, i) => {
+    const c =
+      liste.find(
+        (x) =>
+          x &&
+          [x[cleId], x.id, x.question_id, x.exercice_id].some(
+            (v) => v !== undefined && v !== null && String(v) === String(item.id)
+          )
+      ) ??
+      liste[i] ??
+      {};
+
+    const choisie = lettre(
+      choix[item.id] ?? c.reponse ?? c.reponse_utilisateur
+    );
+    const bonne = lettre(
+      c.bonne_reponse ?? c.reponse_correcte ?? item.bonne_reponse
+    );
+
+    return {
+      numero: i + 1,
+      enonce: texte(item.texte),
+      choisie,
+      bonne,
+      optionChoisie: choisie ? texte(item[`option_${choisie.toLowerCase()}`]) : "",
+      optionBonne: bonne ? texte(item[`option_${bonne.toLowerCase()}`]) : "",
+      explication: texte(c.explication ?? item.explication),
+      juste: bonne ? choisie === bonne : null,
+    };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Composants                                                          */
+/* ------------------------------------------------------------------ */
+
+function PorteConsigne({ titre, detail, onDemarrer }) {
+  const [lu, setLu] = useState(false);
+
+  return (
+    <div className="card narrow">
+      <p className="eyebrow">Avant de commencer</p>
+      <h2 className="h2">{titre}</h2>
+      {detail && <p className="muted">{detail}</p>}
+
+      <div className="consigne" role="note">
+        <strong>Consigne</strong>
+        <p>{CONSIGNE}.</p>
+      </div>
+
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={lu}
+          onChange={(e) => setLu(e.target.checked)}
+        />
+        <span>J'ai bien lu</span>
+      </label>
+
+      <div className="row gap mt">
+        <button className="btn btn-p" disabled={!lu} onClick={onDemarrer}>
+          Commencer
+        </button>
+      </div>
+    </div>
+  );
+}
+function Questionnaire({
+  items,
+  index,
+  setIndex,
+  choix,
+  onChoisir,
+  onTerminer,
+  enCours,
+  erreur,
+  entete,
+}) {
+  const q = items[index];
+  if (!q) return null;
+
+  const repondu = possede(choix, q.id);
+  const nbRepondues = items.filter((i) => possede(choix, i.id)).length;
+  const derniere = index === items.length - 1;
+
+  function terminer() {
+    const restantes = items.length - nbRepondues;
+    if (
+      restantes > 0 &&
+      !window.confirm(
+        `Il reste ${restantes} question(s) sans réponse. Terminer quand même ?`
+      )
+    ) {
+      return;
+    }
+    onTerminer();
+  }
+
+  return (
+    <div className="card">
+      <div className="row between">
+        <div>{entete}</div>
+        <strong className="or">
+          Question {index + 1} / {items.length}
+        </strong>
+      </div>
+
+      <div className="prog" aria-hidden="true">
+        <span style={{ width: `${(nbRepondues / items.length) * 100}%` }} />
+      </div>
+      <p className="muted small">
+        {nbRepondues} réponse(s) enregistrée(s) sur {items.length}
+      </p>
+
+      {erreur && <div className="alert err">{erreur}</div>}
+
+      <div className="rappel">{CONSIGNE}.</div>
+
+      <p className="enonce">{texte(q.texte)}</p>
+
+      {LETTRES.map((l) => (
+        <button
+          key={l}
+          type="button"
+          className={`opt${choix[q.id] === l ? " sel" : ""}`}
+          disabled={repondu}
+          onClick={() => onChoisir(q.id, l)}
+        >
+          <span className="lt">{l}</span>
+          <span>{texte(q[`option_${l.toLowerCase()}`])}</span>
+        </button>
+      ))}
+
+      {repondu && (
+        <p className="muted small">
+          Votre réponse est enregistrée. Elle ne peut plus être modifiée.
+        </p>
+      )}
+
+      <div className="row between wrap mt">
+        <button
+          className="btn btn-s"
+          disabled={index === 0}
+          onClick={() => setIndex((i) => Math.max(0, i - 1))}
+        >
+          ← Précédent
+        </button>
+
+        {!derniere ? (
+          <button
+            className="btn btn-p"
+            onClick={() => setIndex((i) => Math.min(items.length - 1, i + 1))}
+          >
+            Suivant →
+          </button>
+        ) : (
+          <button className="btn btn-p" disabled={enCours} onClick={terminer}>
+            {enCours ? "Correction en cours..." : "Terminer et corriger"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Correction({ elements }) {
+  return (
+    <div className="corrections">
+      <h2 className="h2">Correction détaillée</h2>
+
+      {elements.map((c) => (
+        <article
+          key={c.numero}
+          className={`corr ${
+            c.juste === true ? "juste" : c.juste === false ? "faux" : ""
+          }`}
+        >
+          <div className="row between wrap">
+            <strong>Question {c.numero}</strong>
+            {c.juste !== null && (
+              <span className={`badge ${c.juste ? "ok" : "ko"}`}>
+                {c.juste ? "Bonne réponse" : "Mauvaise réponse"}
+              </span>
+            )}
+          </div>
+
+          <p className="enonce small-enonce">{c.enonce}</p>
+
+          <dl className="dl">
+            <dt>Votre réponse</dt>
+            <dd>
+              {c.choisie ? (
+                <>
+                  <strong>{c.choisie}</strong>
+                  {c.optionChoisie && <> — {c.optionChoisie}</>}
+                </>
+              ) : (
+                <em>Aucune réponse</em>
+              )}
+            </dd>
+
+            <dt>Bonne réponse</dt>
+            <dd>
+              {c.bonne ? (
+                <>
+                  <strong>{c.bonne}</strong>
+                  {c.optionBonne && <> — {c.optionBonne}</>}
+                </>
+              ) : (
+                <em>Non communiquée</em>
+              )}
+            </dd>
+
+            {c.explication && (
+              <>
+                <dt>Explication</dt>
+                <dd>{c.explication}</dd>
+              </>
+            )}
+          </dl>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function Score({ resultat }) {
+  const p = obtenirPourcentage(resultat);
+  return (
+    <div className="score-box">
+      <div className="score" style={{ color: p !== null ? couleurScore(p) : undefined }}>
+        {p !== null ? `${p} %` : "Terminé"}
+      </div>
+      <div className="row gap center wrap muted">
+        {resultat.bonnes_reponses !== undefined && (
+          <span>
+            Bonnes réponses : <strong>{texte(resultat.bonnes_reponses)}</strong>
+          </span>
+        )}
+        {resultat.mauvaises_reponses !== undefined && (
+          <span>
+            Mauvaises réponses :{" "}
+            <strong>{texte(resultat.mauvaises_reponses)}</strong>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Champ({ label, children }) {
+  return (
+    <div className="field">
+      <label>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Application                                                         */
+/* ------------------------------------------------------------------ */
+
 function App() {
   const [page, setPage] = useState("accueil");
 
+  /* Authentification */
   const [accessToken, setAccessToken] = useState(
     () => localStorage.getItem(ACCESS_TOKEN_KEY) || ""
   );
-
   const [refreshToken, setRefreshToken] = useState(
     () => localStorage.getItem(REFRESH_TOKEN_KEY) || ""
   );
-
   const [utilisateur, setUtilisateur] = useState(null);
-
   const [identifiantConnexion, setIdentifiantConnexion] = useState("");
   const [motDePasseConnexion, setMotDePasseConnexion] = useState("");
-
   const [connexionEnCours, setConnexionEnCours] = useState(false);
   const [erreurConnexion, setErreurConnexion] = useState("");
 
-  const [typeInscription, setTypeInscription] = useState("email");
-  const [nomInscription, setNomInscription] = useState("");
-  const [emailInscription, setEmailInscription] = useState("");
-  const [telephoneInscription, setTelephoneInscription] = useState("");
+  /* Inscription */
+  const [identifiantInscription, setIdentifiantInscription] = useState("");
   const [motDePasseInscription, setMotDePasseInscription] = useState("");
-  const [confirmationMotDePasseInscription, setConfirmationMotDePasseInscription] = useState("");
+  const [confirmationMdp, setConfirmationMdp] = useState("");
   const [inscriptionEnCours, setInscriptionEnCours] = useState(false);
   const [erreurInscription, setErreurInscription] = useState("");
-  const [succesInscription, setSuccesInscription] = useState("");
+  const [messageInscription, setMessageInscription] = useState("");
 
+  /* Exercices */
   const [classe, setClasse] = useState("");
   const [serie, setSerie] = useState("");
   const [matiere, setMatiere] = useState("");
-
   const [exercices, setExercices] = useState([]);
   const [chargement, setChargement] = useState(false);
   const [erreur, setErreur] = useState("");
-
   const [exerciceActuel, setExerciceActuel] = useState(0);
   const [reponses, setReponses] = useState({});
-
   const [resultat, setResultat] = useState(null);
   const [correctionEnCours, setCorrectionEnCours] = useState(false);
+  const [exercicesDemarres, setExercicesDemarres] = useState(false);
 
+  /* Examens */
   const [examens, setExamens] = useState([]);
   const [chargementExamens, setChargementExamens] = useState(false);
   const [erreurExamens, setErreurExamens] = useState("");
-
   const [rechercheExamen, setRechercheExamen] = useState("");
   const [filtreClasseExamen, setFiltreClasseExamen] = useState("");
-
   const [examenSelectionne, setExamenSelectionne] = useState(null);
   const [questionsExamen, setQuestionsExamen] = useState([]);
   const [questionExamenActuelle, setQuestionExamenActuelle] = useState(0);
   const [reponsesExamen, setReponsesExamen] = useState({});
-  const [chargementQuestionsExamen, setChargementQuestionsExamen] = useState(false);
+  const [chargementQuestionsExamen, setChargementQuestionsExamen] =
+    useState(false);
   const [erreurQuestionsExamen, setErreurQuestionsExamen] = useState("");
   const [correctionExamenEnCours, setCorrectionExamenEnCours] = useState(false);
   const [resultatExamen, setResultatExamen] = useState(null);
+  const [examenDemarre, setExamenDemarre] = useState(false);
 
-  const [historique, setHistorique] = useState([]);
-
+  /* Création d'examen */
   const [titreExamen, setTitreExamen] = useState("");
   const [descriptionExamen, setDescriptionExamen] = useState("");
   const [classeExamen, setClasseExamen] = useState("");
@@ -74,6 +444,20 @@ function App() {
   const [erreurCreationExamen, setErreurCreationExamen] = useState("");
   const [examenCree, setExamenCree] = useState(null);
 
+  /* Modification d'examen */
+  const [examenEnModification, setExamenEnModification] = useState(null);
+  const [titreModif, setTitreModif] = useState("");
+  const [descriptionModif, setDescriptionModif] = useState("");
+  const [classeModif, setClasseModif] = useState("");
+  const [publicModif, setPublicModif] = useState(true);
+  const [modificationEnCours, setModificationEnCours] = useState(false);
+  const [erreurModification, setErreurModification] = useState("");
+
+  /* Suppression d'examen */
+  const [suppressionEnCours, setSuppressionEnCours] = useState(false);
+  const [erreurSuppression, setErreurSuppression] = useState("");
+
+  /* Ajout de question */
   const [texteQuestion, setTexteQuestion] = useState("");
   const [optionA, setOptionA] = useState("");
   const [optionB, setOptionB] = useState("");
@@ -83,15 +467,23 @@ function App() {
   const [explicationQuestion, setExplicationQuestion] = useState("");
   const [ajoutQuestionEnCours, setAjoutQuestionEnCours] = useState(false);
   const [erreurAjoutQuestion, setErreurAjoutQuestion] = useState("");
+  const [nbQuestionsAjoutees, setNbQuestionsAjoutees] = useState(0);
 
+  /* Historique */
+  const [historique, setHistorique] = useState([]);
+  const [filtreHistorique, setFiltreHistorique] = useState("Tous");
+
+  const estLycee = CLASSES_LYCEE.includes(classe);
+
+  /* ---------------------------------------------------------------- */
+  /* Historique local                                                  */
+  /* ---------------------------------------------------------------- */
   useEffect(() => {
     try {
-      const historiqueSauvegarde = localStorage.getItem(HISTORIQUE_KEY);
-      if (historiqueSauvegarde) {
-        const donnees = JSON.parse(historiqueSauvegarde);
-        if (Array.isArray(donnees)) {
-          setHistorique(donnees);
-        }
+      const sauvegarde = localStorage.getItem(HISTORIQUE_KEY);
+      if (sauvegarde) {
+        const donnees = JSON.parse(sauvegarde);
+        if (Array.isArray(donnees)) setHistorique(donnees);
       }
     } catch (error) {
       console.error("Impossible de charger l'historique local :", error);
@@ -102,176 +494,131 @@ function App() {
     try {
       localStorage.setItem(HISTORIQUE_KEY, JSON.stringify(historique));
     } catch (error) {
-      console.error("Impossible de sauvegarder l'historique local :", error);
+      console.error("Impossible de sauvegarder l'historique :", error);
     }
   }, [historique]);
 
+  /* ---------------------------------------------------------------- */
+  /* Utilisateur connecté                                              */
+  /* ---------------------------------------------------------------- */
   useEffect(() => {
-    if (!accessToken) {
-      return;
-    }
-    chargerUtilisateurConnecte();
-  }, []);
-
-  function sauvegarderTokens(nouveauAccessToken, nouveauRefreshToken) {
-    if (nouveauAccessToken) {
-      localStorage.setItem(ACCESS_TOKEN_KEY, nouveauAccessToken);
-      setAccessToken(nouveauAccessToken);
-    }
-    if (nouveauRefreshToken) {
-      localStorage.setItem(REFRESH_TOKEN_KEY, nouveauRefreshToken);
-      setRefreshToken(nouveauRefreshToken);
-    }
-  }
-
-  function supprimerTokens() {
-    localStorage.removeItem(ACCESS_TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-    setAccessToken("");
-    setRefreshToken("");
-    setUtilisateur(null);
-  }
-
-  function reinitialiserInscription() {
-    setNomInscription("");
-    setEmailInscription("");
-    setTelephoneInscription("");
-    setMotDePasseInscription("");
-    setConfirmationMotDePasseInscription("");
-    setErreurInscription("");
-    setSuccesInscription("");
-  }
-
-  async function sinscrire() {
-    setErreurInscription("");
-    setSuccesInscription("");
-
-    if (!nomInscription.trim()) {
-      setErreurInscription("Veuillez saisir votre nom.");
-      return;
-    }
-
-    if (typeInscription === "email") {
-      if (!emailInscription.trim()) {
-        setErreurInscription("Veuillez saisir votre adresse email.");
+    async function chargerUtilisateur() {
+      if (!accessToken) {
+        setUtilisateur(null);
         return;
       }
-    }
-
-    if (typeInscription === "telephone") {
-      if (!telephoneInscription.trim()) {
-        setErreurInscription("Veuillez saisir votre numéro de téléphone.");
-        return;
+      try {
+        const response = await fetch(`${API_URL}/auth/me`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!response.ok) {
+          setUtilisateur(null);
+          return;
+        }
+        setUtilisateur(await response.json());
+      } catch (error) {
+        console.error("Impossible de récupérer l'utilisateur :", error);
       }
     }
+    chargerUtilisateur();
+  }, [accessToken]);
 
-    if (!motDePasseInscription) {
-      setErreurInscription("Veuillez saisir un mot de passe.");
-      return;
-    }
-
-    if (motDePasseInscription !== confirmationMotDePasseInscription) {
-      setErreurInscription("Les deux mots de passe ne correspondent pas.");
-      return;
-    }
-
-    setInscriptionEnCours(true);
-
+  async function rafraichirToken() {
+    if (!refreshToken) return false;
     try {
-      const endpoint =
-        typeInscription === "email"
-          ? "/auth/register/email"
-          : "/auth/register/telephone";
-
-      const corps =
-        typeInscription === "email"
-          ? {
-              nom: nomInscription.trim(),
-              email: emailInscription.trim(),
-              mot_de_passe: motDePasseInscription,
-            }
-          : {
-              nom: nomInscription.trim(),
-              telephone: telephoneInscription.trim(),
-              mot_de_passe: motDePasseInscription,
-            };
-
-      const response = await fetch(API_URL + endpoint, {
+      const response = await fetch(`${API_URL}/auth/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(corps),
+        body: JSON.stringify({ refresh_token: refreshToken }),
       });
+      if (!response.ok) return false;
 
       const data = await response.json();
+      const nouvelAccess = data.access_token || "";
+      const nouveauRefresh = data.refresh_token || refreshToken;
+      if (!nouvelAccess) return false;
 
-      if (!response.ok) {
-        let message = "Impossible de créer le compte.";
-        if (typeof data.detail === "string") {
-          message = data.detail;
-        } else if (Array.isArray(data.detail)) {
-          message = data.detail
-            .map((element) => (element.msg ? element.msg : "Donnée invalide."))
-            .join(" ");
-        }
-        throw new Error(message);
-      }
-
-      setSuccesInscription("Compte créé avec succès ! Vous pouvez maintenant vous connecter.");
-      setMotDePasseInscription("");
-      setConfirmationMotDePasseInscription("");
-
-      setTimeout(() => {
-        setIdentifiantConnexion(
-          typeInscription === "email"
-            ? emailInscription.trim()
-            : telephoneInscription.trim()
-        );
-        reinitialiserInscription();
-        setPage("connexion");
-      }, 1200);
+      localStorage.setItem(ACCESS_TOKEN_KEY, nouvelAccess);
+      localStorage.setItem(REFRESH_TOKEN_KEY, nouveauRefresh);
+      setAccessToken(nouvelAccess);
+      setRefreshToken(nouveauRefresh);
+      return true;
     } catch (error) {
-      console.error(error);
-      setErreurInscription(error.message || "Impossible de créer le compte.");
-    } finally {
-      setInscriptionEnCours(false);
+      console.error("Impossible de rafraîchir le token :", error);
+      return false;
     }
   }
 
-  async function seConnecter() {
-    if (!identifiantConnexion.trim()) {
-      setErreurConnexion("Veuillez saisir votre email ou votre numéro de téléphone.");
-      return;
-    }
+  async function fetchAuthentifiee(url, options = {}, autoriserRefresh = true) {
+    let response = await fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
 
-    if (!motDePasseConnexion) {
-      setErreurConnexion("Veuillez saisir votre mot de passe.");
-      return;
+    if (response.status === 401 && autoriserRefresh && (await rafraichirToken())) {
+      const nouveau = localStorage.getItem(ACCESS_TOKEN_KEY) || "";
+      response = await fetch(url, {
+        ...options,
+        headers: {
+          ...(options.headers || {}),
+          Authorization: `Bearer ${nouveau}`,
+        },
+      });
     }
+    return response;
+  }
 
-    setConnexionEnCours(true);
+  /* ---------------------------------------------------------------- */
+  /* Connexion / inscription                                           */
+  /* ---------------------------------------------------------------- */
+  async function connecter() {
     setErreurConnexion("");
+    setConnexionEnCours(true);
 
     try {
-      const response = await fetch(API_URL + "/auth/login", {
+      const response = await fetch(`${API_URL}/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          identifiant: identifiantConnexion.trim(),
+          identifiant: identifiantConnexion,
           mot_de_passe: motDePasseConnexion,
         }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(data.detail || "Identifiant ou mot de passe incorrect.");
+        throw new Error(
+          messageErreur(data, "Identifiant ou mot de passe incorrect.")
+        );
       }
 
-      sauvegarderTokens(data.access_token, data.refresh_token);
-      setMotDePasseConnexion("");
-      setErreurConnexion("");
+      const nouvelAccess = data.access_token || "";
+      const nouveauRefresh = data.refresh_token || "";
 
-      await chargerUtilisateurConnecte(data.access_token);
+      localStorage.setItem(ACCESS_TOKEN_KEY, nouvelAccess);
+      localStorage.setItem(REFRESH_TOKEN_KEY, nouveauRefresh);
+      setAccessToken(nouvelAccess);
+      setRefreshToken(nouveauRefresh);
+
+      if (data.user) {
+        setUtilisateur(data.user);
+      } else {
+        try {
+          const me = await fetch(`${API_URL}/auth/me`, {
+            headers: { Authorization: `Bearer ${nouvelAccess}` },
+          });
+          if (me.ok) setUtilisateur(await me.json());
+        } catch (error) {
+          console.error(error);
+        }
+      }
+
+      setIdentifiantConnexion("");
+      setMotDePasseConnexion("");
       setPage("accueil");
     } catch (error) {
       console.error(error);
@@ -281,656 +628,529 @@ function App() {
     }
   }
 
-  async function chargerUtilisateurConnecte(tokenAUtiliser = accessToken) {
-    if (!tokenAUtiliser) {
+  async function inscrire(mode) {
+    setErreurInscription("");
+    setMessageInscription("");
+
+    const identifiant = identifiantInscription.trim();
+
+    if (!identifiant) {
+      setErreurInscription(
+        mode === "email"
+          ? "Veuillez saisir votre adresse email."
+          : "Veuillez saisir votre numéro de téléphone."
+      );
+      return;
+    }
+    if (!motDePasseInscription) {
+      setErreurInscription("Veuillez saisir un mot de passe.");
+      return;
+    }
+    if (motDePasseInscription !== confirmationMdp) {
+      setErreurInscription("Les mots de passe ne correspondent pas.");
       return;
     }
 
-    try {
-      const response = await fetch(API_URL + "/auth/me", {
-        headers: { Authorization: "Bearer " + tokenAUtiliser },
-      });
-
-      if (!response.ok) {
-        return;
-      }
-
-      const data = await response.json();
-      setUtilisateur(data);
-    } catch (error) {
-      console.error("Impossible de récupérer l'utilisateur connecté :", error);
-    }
-  }
-
-  async function rafraichirAccessToken() {
-    if (!refreshToken) {
-      return null;
-    }
+    setInscriptionEnCours(true);
 
     try {
-      const response = await fetch(API_URL + "/auth/refresh", {
+      const response = await fetch(`${API_URL}/auth/register/${mode}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: refreshToken }),
+        body: JSON.stringify({
+          [mode === "email" ? "email" : "telephone"]: identifiant,
+          mot_de_passe: motDePasseInscription,
+        }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        supprimerTokens();
-        return null;
+        throw new Error(messageErreur(data, "Impossible de créer le compte."));
       }
 
-      sauvegarderTokens(data.access_token, data.refresh_token);
-      return data.access_token;
+      setMessageInscription(
+        "Compte créé avec succès. Vous pouvez maintenant vous connecter."
+      );
+      setIdentifiantInscription("");
+      setMotDePasseInscription("");
+      setConfirmationMdp("");
     } catch (error) {
-      console.error("Impossible de renouveler le token :", error);
-      return null;
+      console.error(error);
+      setErreurInscription(error.message || "Impossible de créer le compte.");
+    } finally {
+      setInscriptionEnCours(false);
     }
   }
 
-  async function fetchAuthentifiee(url, options = {}) {
-    let token = accessToken;
+  function deconnecter() {
+    localStorage.removeItem(ACCESS_TOKEN_KEY);
+    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    setAccessToken("");
+    setRefreshToken("");
+    setUtilisateur(null);
 
-    if (!token) {
-      throw new Error("Vous devez être connecté pour effectuer cette action.");
-    }
+    setExamenCree(null);
+    setExamenSelectionne(null);
+    setQuestionsExamen([]);
+    setReponsesExamen({});
+    setResultatExamen(null);
+    setExamenDemarre(false);
+    setExamenEnModification(null);
+    setErreurModification("");
+    setErreurSuppression("");
 
-    const optionsAvecToken = {
-      ...options,
-      headers: {
-        ...(options.headers || {}),
-        Authorization: "Bearer " + token,
-      },
-    };
-
-    let response = await fetch(url, optionsAvecToken);
-
-    if (response.status === 401) {
-      const nouveauToken = await rafraichirAccessToken();
-
-      if (!nouveauToken) {
-        throw new Error("Votre session a expiré. Veuillez vous reconnecter.");
-      }
-
-      token = nouveauToken;
-
-      response = await fetch(url, {
-        ...options,
-        headers: {
-          ...(options.headers || {}),
-          Authorization: "Bearer " + token,
-        },
-      });
-    }
-
-    return response;
-  }
-
-  function seDeconnecter() {
-    supprimerTokens();
     setPage("accueil");
-    setErreurConnexion("");
-    setIdentifiantConnexion("");
-    setMotDePasseConnexion("");
   }
 
-  function ajouterHistorique(resultatHistorique) {
-    const nouvelleEntree = {
-      id: Date.now(),
-      date: new Date().toISOString(),
-      ...resultatHistorique,
-    };
-
-    setHistorique((ancienHistorique) => [nouvelleEntree, ...ancienHistorique]);
+  /* ---------------------------------------------------------------- */
+  /* Exercices                                                         */
+  /* ---------------------------------------------------------------- */
+  function obtenirMatieres() {
+    if (classe === "6e" || classe === "5e") {
+      return ["Maths", "SVT", "Histoire-Géographie"];
+    }
+    if (classe === "4e" || classe === "3e") {
+      return ["Maths", "Physique-Chimie", "SVT", "Histoire-Géographie"];
+    }
+    if (estLycee) {
+      if (serie === "scientifique") {
+        return [
+          "Histoire-Géographie",
+          "SVT",
+          "Maths",
+          "Physique-Chimie",
+          "Philosophie",
+          "Français",
+        ];
+      }
+      if (serie === "littéraire") {
+        return [
+          "Français",
+          "Maths",
+          "Anglais",
+          "Allemand",
+          "Histoire-Géographie",
+          "Philosophie",
+        ];
+      }
+    }
+    return [];
   }
-
-  function effacerHistorique() {
-    const confirmation = window.confirm("Voulez-vous vraiment effacer tout votre historique ?");
-    if (!confirmation) {
-      return;
-    }
-    setHistorique([]);
-  }
-
-  const classesCollege = ["6e", "5e", "4e", "3e"];
-  const classesLycee = ["2nde", "1ère", "Terminale"];
-  const toutesLesClasses = [...classesCollege, ...classesLycee];
-
-  const matieresCollege = {
-    "6e": ["Maths", "SVT", "Histoire-Géographie"],
-    "5e": ["Maths", "SVT", "Histoire-Géographie"],
-    "4e": ["Maths", "Physique-Chimie", "SVT", "Histoire-Géographie"],
-    "3e": ["Maths", "Physique-Chimie", "SVT", "Histoire-Géographie"],
-  };
-
-  const matieresScientifique = [
-    "Histoire-Géographie",
-    "SVT",
-    "Maths",
-    "Physique-Chimie",
-    "Philosophie",
-    "Français",
-  ];
-
-  const matieresLitteraire = [
-    "Français",
-    "Maths",
-    "Anglais",
-    "Allemand",
-    "Histoire-Géographie",
-    "Philosophie",
-  ];
-
-  useEffect(() => {
-    if (!classe || !matiere) {
-      return;
-    }
-    chargerExercices();
-  }, [classe, serie, matiere]);
-
-  useEffect(() => {
-    if (page === "examens") {
-      chargerExamens();
-    }
-  }, [page]);
 
   async function chargerExercices() {
+    if (!classe || !matiere) {
+      setErreur("Choisissez une classe et une matière.");
+      return;
+    }
+
     setChargement(true);
     setErreur("");
-    setExercices([]);
-    setExerciceActuel(0);
-    setReponses({});
     setResultat(null);
+    setReponses({});
+    setExerciceActuel(0);
+    setExercicesDemarres(false);
 
     try {
-      let url = API_URL + "/exercices/classe/" + encodeURIComponent(classe);
-
-      if (serie) {
-        url += "?serie=" + encodeURIComponent(serie);
-      }
+      let url = `${API_URL}/exercices/classe/${encodeURIComponent(classe)}`;
+      if (serie) url += `?serie=${encodeURIComponent(serie)}`;
 
       const response = await fetch(url);
-
-      if (!response.ok) {
-        throw new Error("Erreur lors du chargement des exercices.");
-      }
+      if (!response.ok) throw new Error("Réponse invalide du serveur.");
 
       const data = await response.json();
-      const exercicesFiltres = data.filter((exercice) => exercice.matiere === matiere);
+      const filtres = Array.isArray(data)
+        ? data.filter((e) => e.matiere === matiere)
+        : [];
 
-      setExercices(exercicesFiltres);
-
-      if (exercicesFiltres.length === 0) {
-        setErreur("Aucun exercice disponible pour cette matière.");
+      setExercices(filtres);
+      if (filtres.length === 0) {
+        setErreur("Aucun exercice disponible pour cette sélection.");
       }
     } catch (error) {
       console.error(error);
-      setErreur("Impossible de charger les exercices. Vérifie que le serveur FastAPI est bien lancé.");
+      setExercices([]);
+      setErreur(
+        "Impossible de charger les exercices. Vérifiez que le serveur est bien démarré."
+      );
     } finally {
       setChargement(false);
     }
   }
 
-  async function chargerExamens() {
-    setChargementExamens(true);
-    setErreurExamens("");
-
-    try {
-      const response = await fetch(API_URL + "/examens/");
-
-      if (!response.ok) {
-        throw new Error("Erreur lors du chargement des examens.");
-      }
-
-      const data = await response.json();
-      setExamens(Array.isArray(data) ? data : []);
-    } catch (error) {
-      console.error(error);
-      setErreurExamens("Impossible de charger les examens. Vérifie que le serveur FastAPI est bien lancé.");
-    } finally {
-      setChargementExamens(false);
-    }
-  }
-
-  async function ouvrirExamen(examen) {
-    setExamenSelectionne(examen);
-    setQuestionsExamen([]);
-    setQuestionExamenActuelle(0);
-    setReponsesExamen({});
-    setResultatExamen(null);
-    setErreurQuestionsExamen("");
-    setChargementQuestionsExamen(true);
-    setPage("examen_questions");
-
-    try {
-      const response = await fetch(
-        API_URL + "/questions/examen/" + encodeURIComponent(examen.id)
-      );
-
-      if (!response.ok) {
-        throw new Error("Erreur lors du chargement des questions.");
-      }
-
-      const data = await response.json();
-      setQuestionsExamen(Array.isArray(data) ? data : []);
-
-      if (data.length === 0) {
-        setErreurQuestionsExamen("Cet examen ne contient aucune question.");
-      }
-    } catch (error) {
-      console.error(error);
-      setErreurQuestionsExamen("Impossible de charger les questions de cet examen.");
-    } finally {
-      setChargementQuestionsExamen(false);
-    }
-  }
-
-  function choisirReponseExamen(questionId, reponse) {
-    setReponsesExamen((anciennesReponses) => {
-      if (anciennesReponses[questionId]) {
-        return anciennesReponses;
-      }
-      return { ...anciennesReponses, [questionId]: reponse };
-    });
-  }
-
-  function questionExamenSuivante() {
-    if (questionExamenActuelle < questionsExamen.length - 1) {
-      setQuestionExamenActuelle(questionExamenActuelle + 1);
-    }
-  }
-
-  function questionExamenPrecedente() {
-    if (questionExamenActuelle > 0) {
-      setQuestionExamenActuelle(questionExamenActuelle - 1);
-    }
-  }
-
-  async function terminerExamen() {
-    if (questionsExamen.length === 0) {
-      return;
-    }
-
-    const toutesLesReponses = questionsExamen.every(
-      (question) => reponsesExamen[question.id]
-    );
-
-    if (!toutesLesReponses) {
-      alert("Veuillez répondre à toutes les questions avant de terminer l'examen.");
-      return;
-    }
-
-    setCorrectionExamenEnCours(true);
-    setErreurQuestionsExamen("");
-
-    try {
-      const resultats = [];
-
-      for (const question of questionsExamen) {
-        const response = await fetch(API_URL + "/reponses/visiteur", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            question_id: question.id,
-            reponse: reponsesExamen[question.id],
-          }),
-        });
-
-        if (!response.ok) {
-          throw new Error("Erreur lors de l'envoi d'une réponse.");
-        }
-
-        const data = await response.json();
-
-        resultats.push({
-          question: question,
-          reponseDonnee: reponsesExamen[question.id],
-          estCorrecte: data.est_correcte,
-          bonneReponse: data.bonne_reponse || null,
-          explication: data.explication || null,
-        });
-      }
-
-      const bonnesReponses = resultats.filter(
-        (resultatQuestion) => resultatQuestion.estCorrecte
-      ).length;
-
-      const mauvaisesReponses = resultats.length - bonnesReponses;
-
-      const pourcentage =
-        resultats.length > 0
-          ? Math.round((bonnesReponses / resultats.length) * 10000) / 100
-          : 0;
-
-      const nouveauResultatExamen = {
-        score: bonnesReponses + "/" + resultats.length,
-        pourcentage: pourcentage,
-        totalQuestions: resultats.length,
-        bonnesReponses: bonnesReponses,
-        mauvaisesReponses: mauvaisesReponses,
-        corrections: resultats,
-      };
-
-      setResultatExamen(nouveauResultatExamen);
-
-      ajouterHistorique({
-        type: "Examen",
-        titre: examenSelectionne?.titre || "Examen sans titre",
-        classe: examenSelectionne?.classe || "",
-        score: nouveauResultatExamen.score,
-        pourcentage: nouveauResultatExamen.pourcentage,
-      });
-
-      setPage("resultat_examen");
-    } catch (error) {
-      console.error(error);
-      setErreurQuestionsExamen("Impossible de corriger l'examen. Vérifie que le serveur FastAPI est bien lancé.");
-    } finally {
-      setCorrectionExamenEnCours(false);
-    }
-  }
-
-  function retourAuxExamens() {
-    setPage("examens");
-    setExamenSelectionne(null);
-    setQuestionsExamen([]);
-    setQuestionExamenActuelle(0);
-    setReponsesExamen({});
-    setResultatExamen(null);
-    setErreurQuestionsExamen("");
-  }
-
-  function allerAccueil() {
-    setPage("accueil");
-    setClasse("");
-    setSerie("");
-    setMatiere("");
-    setExercices([]);
-    setReponses({});
-    setExerciceActuel(0);
-    setResultat(null);
-    setExamenSelectionne(null);
-    setQuestionsExamen([]);
-    setQuestionExamenActuelle(0);
-    setReponsesExamen({});
-    setResultatExamen(null);
-  }
-
-  function allerExercices() {
-    setPage("classes");
-    setClasse("");
-    setSerie("");
-    setMatiere("");
-    setExercices([]);
-    setReponses({});
-    setExerciceActuel(0);
-    setResultat(null);
-  }
-
-  function choisirClasse(nomClasse) {
-    setClasse(nomClasse);
-    setSerie("");
-    setMatiere("");
-    setExercices([]);
-    setReponses({});
-    setExerciceActuel(0);
-    setResultat(null);
-
-    if (classesCollege.includes(nomClasse)) {
-      setPage("matieres");
-    } else {
-      setPage("series");
-    }
-  }
-
-  function choisirSerie(nomSerie) {
-    setSerie(nomSerie);
-    setMatiere("");
-    setExercices([]);
-    setReponses({});
-    setExerciceActuel(0);
-    setResultat(null);
-    setPage("matieres");
-  }
-
-  function choisirMatiere(nomMatiere) {
-    setMatiere(nomMatiere);
-    setExercices([]);
-    setReponses({});
-    setExerciceActuel(0);
-    setResultat(null);
-    setPage("questions");
-  }
-
   function choisirReponse(exerciceId, reponse) {
-    setReponses((anciennesReponses) => {
-      if (anciennesReponses[exerciceId]) {
-        return anciennesReponses;
-      }
-      return { ...anciennesReponses, [exerciceId]: reponse };
-    });
-  }
-
-  function exerciceSuivant() {
-    if (exerciceActuel < exercices.length - 1) {
-      setExerciceActuel(exerciceActuel + 1);
-    }
-  }
-
-  function exercicePrecedent() {
-    if (exerciceActuel > 0) {
-      setExerciceActuel(exerciceActuel - 1);
-    }
+    setReponses((ancien) =>
+      possede(ancien, exerciceId) ? ancien : { ...ancien, [exerciceId]: reponse }
+    );
   }
 
   async function corrigerExercices() {
-    if (exercices.length === 0) {
-      return;
-    }
-
-    const toutesLesReponses = exercices.every((exercice) => reponses[exercice.id]);
-
-    if (!toutesLesReponses) {
-      alert("Veuillez répondre à toutes les questions avant de terminer.");
-      return;
-    }
+    if (exercices.length === 0) return;
 
     setCorrectionEnCours(true);
     setErreur("");
 
-    const reponsesEnvoyees = exercices.map((exercice) => ({
-      exercice_id: exercice.id,
-      reponse: reponses[exercice.id] || null,
-    }));
-
     try {
-      const response = await fetch(API_URL + "/exercices/corriger", {
+      const payload = exercices.map((e) => ({
+        exercice_id: e.id,
+        reponse: reponses[e.id] || "",
+      }));
+
+      const response = await fetch(`${API_URL}/exercices/corriger`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reponsesEnvoyees),
+        body: JSON.stringify(payload),
       });
+
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error("Erreur lors de la correction des exercices.");
+        throw new Error(
+          messageErreur(data, "Impossible de corriger les exercices.")
+        );
       }
 
-      const data = await response.json();
       setResultat(data);
-
-      ajouterHistorique({
-        type: "Exercices",
-        titre: "Entraînement d'exercices",
-        classe: classe,
-        serie: serie,
-        matiere: matiere,
-        score: data.score,
-        pourcentage: data.pourcentage,
-      });
-
-      setPage("resultat");
+      setHistorique((ancien) =>
+        [
+          {
+            type: "Exercices",
+            date: new Date().toISOString(),
+            classe,
+            serie,
+            matiere,
+            resultat: data,
+          },
+          ...ancien,
+        ].slice(0, 50)
+      );
     } catch (error) {
       console.error(error);
-      setErreur("Impossible de corriger les exercices. Vérifie que le serveur FastAPI est bien lancé.");
+      setErreur(error.message || "Impossible de corriger les exercices.");
     } finally {
       setCorrectionEnCours(false);
     }
   }
 
-  function retourAuxMatieres() {
-    setPage("matieres");
+  function ouvrirExercices() {
+    setErreur("");
+    setResultat(null);
     setExercices([]);
     setReponses({});
     setExerciceActuel(0);
-    setResultat(null);
+    setExercicesDemarres(false);
+    setPage("exercices");
   }
 
-  function getMatieres() {
-    if (classesCollege.includes(classe)) {
-      return matieresCollege[classe] || [];
+  /* ---------------------------------------------------------------- */
+  /* Examens                                                           */
+  /* ---------------------------------------------------------------- */
+  async function chargerExamens() {
+    setChargementExamens(true);
+    setErreurExamens("");
+
+    try {
+      const response = await fetch(`${API_URL}/examens/`);
+      if (!response.ok) throw new Error("Impossible de charger les examens.");
+      const data = await response.json();
+      setExamens(Array.isArray(data) ? data : []);
+    } catch (error) {
+      console.error("Erreur lors du chargement des examens :", error);
+      setErreurExamens(error.message || "Impossible de charger les examens.");
+    } finally {
+      setChargementExamens(false);
     }
-    if (serie === "scientifique") {
-      return matieresScientifique;
-    }
-    if (serie === "littéraire") {
-      return matieresLitteraire;
-    }
-    return [];
   }
 
-  function calculerStatistiques() {
-    const totalTentatives = historique.length;
+  function reinitialiserPassageExamen() {
+    setExamenSelectionne(null);
+    setQuestionsExamen([]);
+    setReponsesExamen({});
+    setResultatExamen(null);
+    setErreurQuestionsExamen("");
+    setQuestionExamenActuelle(0);
+    setExamenDemarre(false);
+  }
 
-    if (totalTentatives === 0) {
-      return { totalTentatives: 0, meilleurScore: 0, moyenne: 0 };
+  function ouvrirExamens() {
+    setErreurExamens("");
+    setRechercheExamen("");
+    setFiltreClasseExamen("");
+    reinitialiserPassageExamen();
+    setPage("examens");
+    chargerExamens();
+  }
+
+  const examensFiltres = examens.filter((examen) => {
+    const recherche = rechercheExamen.trim().toLowerCase();
+    const okRecherche =
+      !recherche ||
+      texte(examen.titre).toLowerCase().includes(recherche) ||
+      texte(examen.description).toLowerCase().includes(recherche);
+    const okClasse = !filtreClasseExamen || examen.classe === filtreClasseExamen;
+    return okRecherche && okClasse;
+  });
+
+  function estProprietaireExamen(examen) {
+    if (!utilisateur || !examen) return false;
+
+    const utilisateurId = utilisateur.id ?? utilisateur.user_id;
+    const createurId =
+      examen.createur_id ?? examen.createurId ?? examen.createur?.id;
+
+    if (
+      utilisateurId === undefined ||
+      utilisateurId === null ||
+      createurId === undefined ||
+      createurId === null
+    ) {
+      return false;
     }
-
-    const pourcentages = historique
-      .map((element) => Number(element.pourcentage))
-      .filter((valeur) => Number.isFinite(valeur));
-
-    const meilleurScore = pourcentages.length > 0 ? Math.max(...pourcentages) : 0;
-
-    const moyenne =
-      pourcentages.length > 0
-        ? Math.round(
-            (pourcentages.reduce((total, valeur) => total + valeur, 0) / pourcentages.length) * 100
-          ) / 100
-        : 0;
-
-    return { totalTentatives, meilleurScore, moyenne };
+    return Number(utilisateurId) === Number(createurId);
   }
 
   async function creerExamen() {
+    setErreurCreationExamen("");
+
     if (!accessToken) {
       setErreurCreationExamen("Vous devez être connecté pour créer un examen.");
-      setPage("connexion");
       return;
     }
-
     if (!titreExamen.trim()) {
-      alert("Veuillez saisir le titre de l'examen.");
+      setErreurCreationExamen("Veuillez saisir le titre de l'examen.");
       return;
     }
-
     if (!classeExamen) {
-      alert("Veuillez sélectionner une classe.");
+      setErreurCreationExamen("Veuillez choisir une classe.");
       return;
     }
 
     setCreationExamenEnCours(true);
-    setErreurCreationExamen("");
-    setExamenCree(null);
 
     try {
-      const response = await fetchAuthentifiee(API_URL + "/examens/", {
+      const response = await fetchAuthentifiee(`${API_URL}/examens/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           titre: titreExamen.trim(),
-          description: descriptionExamen.trim() || null,
+          description: descriptionExamen.trim(),
           classe: classeExamen,
           public: publicExamen,
         }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(data.detail || "Impossible de créer l'examen.");
+        throw new Error(messageErreur(data, "Impossible de créer l'examen."));
       }
 
       setExamenCree(data);
+      setNbQuestionsAjoutees(0);
       setTitreExamen("");
       setDescriptionExamen("");
       setClasseExamen("");
       setPublicExamen(true);
 
       await chargerExamens();
+      setPage("ajouter-question");
     } catch (error) {
-      console.error(error);
+      console.error("Erreur lors de la création de l'examen :", error);
       setErreurCreationExamen(error.message || "Impossible de créer l'examen.");
     } finally {
       setCreationExamenEnCours(false);
     }
   }
 
-  function reinitialiserFormulaireQuestion() {
-    setTexteQuestion("");
-    setOptionA("");
-    setOptionB("");
-    setOptionC("");
-    setOptionD("");
-    setBonneReponse("");
-    setExplicationQuestion("");
+  function preparerModificationExamen(examen) {
+    if (!estProprietaireExamen(examen)) {
+      setErreurExamens("Vous ne pouvez modifier que vos propres examens.");
+      return;
+    }
+    setErreurModification("");
+    setExamenEnModification(examen);
+    setTitreModif(examen.titre || "");
+    setDescriptionModif(examen.description || "");
+    setClasseModif(examen.classe || "");
+    setPublicModif(examen.public !== false);
+    setPage("modifier-examen");
+  }
+
+  async function modifierExamen() {
+    setErreurModification("");
+
+    if (!examenEnModification) {
+      setErreurModification("Aucun examen sélectionné.");
+      return;
+    }
+    if (!estProprietaireExamen(examenEnModification)) {
+      setErreurModification("Vous ne pouvez modifier que vos propres examens.");
+      return;
+    }
+    if (!titreModif.trim()) {
+      setErreurModification("Veuillez saisir le titre de l'examen.");
+      return;
+    }
+    if (!classeModif) {
+      setErreurModification("Veuillez choisir une classe.");
+      return;
+    }
+
+    setModificationEnCours(true);
+
+    try {
+      const examenId = examenEnModification.id;
+
+      const response = await fetchAuthentifiee(`${API_URL}/examens/${examenId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          titre: titreModif.trim(),
+          description: descriptionModif.trim(),
+          classe: classeModif,
+          public: publicModif,
+        }),
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(messageErreur(data, "Impossible de modifier l'examen."));
+      }
+
+      setExamens((anciens) =>
+        anciens.map((e) => (e.id === examenId ? { ...e, ...data } : e))
+      );
+      setExamenCree((ancien) =>
+        ancien && ancien.id === examenId ? { ...ancien, ...data } : ancien
+      );
+      setExamenEnModification(null);
+
+      await chargerExamens();
+      setPage("examens");
+    } catch (error) {
+      console.error("Erreur lors de la modification de l'examen :", error);
+      setErreurModification(error.message || "Impossible de modifier l'examen.");
+    } finally {
+      setModificationEnCours(false);
+    }
+  }
+
+  async function supprimerExamen(examen) {
+    setErreurSuppression("");
+    if (!examen) return;
+
+    if (!estProprietaireExamen(examen)) {
+      setErreurExamens("Vous ne pouvez supprimer que vos propres examens.");
+      return;
+    }
+
+    const confirmation = window.confirm(
+      `Voulez-vous vraiment supprimer l'examen « ${
+        examen.titre || "sans titre"
+      } » ?\n\nCette action est définitive.`
+    );
+    if (!confirmation) return;
+
+    setSuppressionEnCours(true);
+
+    try {
+      const examenId = examen.id;
+
+      const response = await fetchAuthentifiee(`${API_URL}/examens/${examenId}`, {
+        method: "DELETE",
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(messageErreur(data, "Impossible de supprimer l'examen."));
+      }
+
+      setExamens((anciens) => anciens.filter((e) => e.id !== examenId));
+
+      if (examenSelectionne && examenSelectionne.id === examenId) {
+        reinitialiserPassageExamen();
+      }
+      if (examenCree && examenCree.id === examenId) setExamenCree(null);
+      if (examenEnModification && examenEnModification.id === examenId) {
+        setExamenEnModification(null);
+      }
+
+      setPage("examens");
+    } catch (error) {
+      console.error("Erreur lors de la suppression de l'examen :", error);
+      setErreurSuppression(error.message || "Impossible de supprimer l'examen.");
+    } finally {
+      setSuppressionEnCours(false);
+    }
+  }
+
+  async function recupererQuestions(examenId) {
+    const response = await fetch(`${API_URL}/questions/examen/${examenId}`);
+    if (!response.ok) {
+      throw new Error("Impossible de charger les questions de cet examen.");
+    }
+    const data = await response.json();
+    return Array.isArray(data) ? data : [];
+  }
+
+  async function selectionnerExamen(examen) {
+    reinitialiserPassageExamen();
+    setExamenSelectionne(examen);
+    setChargementQuestionsExamen(true);
+
+    try {
+      setQuestionsExamen(await recupererQuestions(examen.id));
+      setPage("passer-examen");
+    } catch (error) {
+      console.error("Erreur lors du chargement des questions :", error);
+      setErreurExamens(error.message || "Impossible de charger les questions.");
+      setExamenSelectionne(null);
+    } finally {
+      setChargementQuestionsExamen(false);
+    }
+  }
+
+  function choisirReponseExamen(questionId, reponse) {
+    setReponsesExamen((ancien) =>
+      possede(ancien, questionId) ? ancien : { ...ancien, [questionId]: reponse }
+    );
   }
 
   async function ajouterQuestion() {
+    setErreurAjoutQuestion("");
+
     if (!accessToken) {
-      setErreurAjoutQuestion("Vous devez être connecté pour ajouter une question.");
-      setPage("connexion");
+      setErreurAjoutQuestion("Vous devez être connecté.");
       return;
     }
-
     if (!examenCree) {
+      setErreurAjoutQuestion("Aucun examen n'est sélectionné.");
       return;
     }
-
     if (!texteQuestion.trim()) {
-      alert("Veuillez saisir la question.");
+      setErreurAjoutQuestion("Veuillez saisir la question.");
       return;
     }
-
-    if (!optionA.trim()) {
-      alert("Veuillez saisir l'option A.");
+    if (
+      !optionA.trim() ||
+      !optionB.trim() ||
+      !optionC.trim() ||
+      !optionD.trim()
+    ) {
+      setErreurAjoutQuestion("Veuillez remplir les quatre propositions.");
       return;
     }
-
-    if (!optionB.trim()) {
-      alert("Veuillez saisir l'option B.");
-      return;
-    }
-
-    if (!optionC.trim()) {
-      alert("Veuillez saisir l'option C.");
-      return;
-    }
-
-    if (!optionD.trim()) {
-      alert("Veuillez saisir l'option D.");
-      return;
-    }
-
     if (!bonneReponse) {
-      alert("Veuillez sélectionner la bonne réponse.");
+      setErreurAjoutQuestion("Veuillez choisir la bonne réponse.");
       return;
     }
 
     setAjoutQuestionEnCours(true);
-    setErreurAjoutQuestion("");
 
     try {
-      const response = await fetchAuthentifiee(API_URL + "/questions/", {
+      const response = await fetchAuthentifiee(`${API_URL}/questions/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -940,126 +1160,211 @@ function App() {
           option_c: optionC.trim(),
           option_d: optionD.trim(),
           bonne_reponse: bonneReponse,
-          explication: explicationQuestion.trim() || null,
+          explication: explicationQuestion.trim(),
           examen_id: examenCree.id,
         }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(data.detail || "Impossible d'ajouter la question.");
+        throw new Error(messageErreur(data, "Impossible d'ajouter la question."));
       }
 
-      reinitialiserFormulaireQuestion();
-      alert("Question ajoutée avec succès.");
+      setTexteQuestion("");
+      setOptionA("");
+      setOptionB("");
+      setOptionC("");
+      setOptionD("");
+      setBonneReponse("");
+      setExplicationQuestion("");
+      setNbQuestionsAjoutees((n) => n + 1);
     } catch (error) {
-      console.error(error);
+      console.error("Erreur lors de l'ajout de la question :", error);
       setErreurAjoutQuestion(error.message || "Impossible d'ajouter la question.");
     } finally {
       setAjoutQuestionEnCours(false);
     }
   }
 
-  const statistiques = calculerStatistiques();
+  function viderFormulaireQuestion() {
+    setTexteQuestion("");
+    setOptionA("");
+    setOptionB("");
+    setOptionC("");
+    setOptionD("");
+    setBonneReponse("");
+    setExplicationQuestion("");
+    setErreurAjoutQuestion("");
+  }
 
-  const examensFiltres = examens.filter((examen) => {
-    const recherche = rechercheExamen.trim().toLowerCase();
+  function terminerCreationExamen() {
+    viderFormulaireQuestion();
+    setPage("examens");
+    chargerExamens();
+  }
 
-    const correspondRecherche =
-      !recherche ||
-      (examen.titre || "").toLowerCase().includes(recherche) ||
-      (examen.description || "").toLowerCase().includes(recherche);
+  function ouvrirCreationExamen() {
+    if (!accessToken) {
+      setPage("connexion");
+      return;
+    }
+    setTitreExamen("");
+    setDescriptionExamen("");
+    setClasseExamen("");
+    setPublicExamen(true);
+    setErreurCreationExamen("");
+    setExamenCree(null);
+    setNbQuestionsAjoutees(0);
+    viderFormulaireQuestion();
+    setPage("creer-examen");
+  }
 
-    const correspondClasse = !filtreClasseExamen || examen.classe === filtreClasseExamen;
+  async function corrigerExamen() {
+    if (!examenSelectionne || questionsExamen.length === 0) return;
 
-    return correspondRecherche && correspondClasse;
-  });
+    setCorrectionExamenEnCours(true);
+    setErreurQuestionsExamen("");
 
-  const exercice = exercices.length > 0 ? exercices[exerciceActuel] : null;
-  const questionExamen =
-    questionsExamen.length > 0 ? questionsExamen[questionExamenActuelle] : null;
+    try {
+      const payload = questionsExamen.map((q) => ({
+        question_id: q.id,
+        reponse: reponsesExamen[q.id] || "",
+      }));
+
+      const response = await fetch(`${API_URL}/reponses/visiteur`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          examen_id: examenSelectionne.id,
+          reponses: payload,
+        }),
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(messageErreur(data, "Impossible de corriger l'examen."));
+      }
+
+      setResultatExamen(data);
+      setHistorique((ancien) =>
+        [
+          {
+            type: "Examen",
+            date: new Date().toISOString(),
+            examen_id: examenSelectionne.id,
+            titre: examenSelectionne.titre,
+            classe: examenSelectionne.classe,
+            resultat: data,
+          },
+          ...ancien,
+        ].slice(0, 50)
+      );
+      setPage("resultat-examen");
+    } catch (error) {
+      console.error("Erreur lors de la correction de l'examen :", error);
+      setErreurQuestionsExamen(error.message || "Impossible de corriger l'examen.");
+    } finally {
+      setCorrectionExamenEnCours(false);
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Historique                                                        */
+  /* ---------------------------------------------------------------- */
+  function supprimerEntreeHistorique(indexASupprimer) {
+    setHistorique((ancien) => ancien.filter((_, i) => i !== indexASupprimer));
+  }
+
+  function viderHistorique() {
+    if (window.confirm("Voulez-vous vraiment effacer tout l'historique ?")) {
+      setHistorique([]);
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Rendu                                                             */
+  /* ---------------------------------------------------------------- */
+  const nomUtilisateur = "Fidèle";
+
+  const navItems = [
+    ["accueil", "Accueil", () => setPage("accueil")],
+    ["exercices", "Exercices", ouvrirExercices],
+    ["examens", "Examens", ouvrirExamens],
+    ["historique", "Historique", () => setPage("historique")],
+  ];
+
+  const pageActive =
+    page === "passer-examen" || page === "resultat-examen"
+      ? "examens"
+      : ["creer-examen", "modifier-examen", "ajouter-question"].includes(page)
+      ? "examens"
+      : page;
 
   return (
-    <div
-      style={{
-        minHeight: "100vh",
-        fontFamily: "Arial, sans-serif",
-        backgroundColor: "#fff7ed",
-        color: "#222",
-      }}
-    >
-      <header style={{ backgroundColor: "#1f2937", color: "white", padding: "20px" }}>
-        <div
-          style={{
-            maxWidth: "1100px",
-            margin: "0 auto",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: "20px",
-            flexWrap: "wrap",
-          }}
-        >
-          <h1 style={{ margin: 0, cursor: "pointer" }} onClick={allerAccueil}>
+    <div className="xe">
+      <style>{STYLES}</style>
+
+      {/* Arrière-plan décoratif : « Monsieur X » */}
+      <div className="bg-x" aria-hidden="true">
+        <span className="bg-x-grand">Monsieur X</span>
+      </div>
+
+      <header className="head">
+        <div className="wrap head-in">
+          <button className="logo" onClick={() => setPage("accueil")}>
             X_Exam
-          </h1>
+          </button>
 
-          <nav style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
-            <button type="button" onClick={allerAccueil} style={buttonStyle}>
-              Accueil
-            </button>
+          <nav className="nav">
+            {navItems.map(([cle, libelle, action]) => (
+              <button
+                key={cle}
+                className={`nav-b${pageActive === cle ? " on" : ""}`}
+                onClick={action}
+              >
+                {libelle}
+              </button>
+            ))}
 
-            <button type="button" onClick={allerExercices} style={buttonStyle}>
-              Exercices
-            </button>
-
-            <button type="button" onClick={() => setPage("examens")} style={buttonStyle}>
-              Examens
-            </button>
-
-            <button type="button" onClick={() => setPage("creer_examen")} style={buttonStyle}>
-              Créer un examen
-            </button>
-
-            <button type="button" onClick={() => setPage("historique")} style={buttonStyle}>
-              Historique
-            </button>
+            <span className="sep" aria-hidden="true" />
 
             {utilisateur ? (
               <>
-                <span
-                  style={{
-                    padding: "10px 14px",
-                    borderRadius: "8px",
-                    backgroundColor: "#374151",
-                    color: "white",
-                    fontWeight: "bold",
-                  }}
-                >
-                  👤 {utilisateur.nom || utilisateur.email || utilisateur.telephone || "Connecté"}
+                <button className="btn btn-p btn-sm" onClick={ouvrirCreationExamen}>
+                  Créer un examen
+                </button>
+                <span className="who" title={nomUtilisateur}>
+                  {nomUtilisateur}
                 </span>
-
-                <button type="button" onClick={seDeconnecter} style={buttonStyle}>
+                <button className="nav-b" onClick={deconnecter}>
                   Déconnexion
                 </button>
               </>
             ) : (
               <>
                 <button
-                  type="button"
+                  className={`nav-b${page === "connexion" ? " on" : ""}`}
+                  onClick={() => {
+                    setErreurConnexion("");
+                    setPage("connexion");
+                  }}
+                >
+                  Connexion
+                </button>
+                <button
+                  className="btn btn-p btn-sm"
                   onClick={() => {
                     setErreurInscription("");
-                    setSuccesInscription("");
+                    setMessageInscription("");
+                    setIdentifiantInscription("");
+                    setMotDePasseInscription("");
+                    setConfirmationMdp("");
                     setPage("inscription");
                   }}
-                  style={buttonStyle}
                 >
                   Inscription
-                </button>
-
-                <button type="button" onClick={() => setPage("connexion")} style={primaryButtonStyle}>
-                  Connexion
                 </button>
               </>
             )}
@@ -1067,1436 +1372,1046 @@ function App() {
         </div>
       </header>
 
-      <main style={{ maxWidth: "1100px", margin: "0 auto", padding: "30px 20px" }}>
+      <main className="wrap main">
+        {/* ACCUEIL */}
         {page === "accueil" && (
           <section>
-            <div style={{ ...cardStyle, textAlign: "center", padding: "45px 25px" }}>
-              <p
-                style={{
-                  fontSize: "14px",
-                  fontWeight: "bold",
-                  textTransform: "uppercase",
-                  letterSpacing: "1px",
-                  marginBottom: "10px",
-                  color: "#ea580c",
-                }}
-              >
-                Plateforme éducative
+            <div className="hero">
+              <h1>Révisez. Évaluez-vous. Progressez.</h1>
+              <p>
+                Des exercices à choix multiples par classe et par matière, des
+                examens créés par la communauté, et une correction détaillée
+                pour comprendre chaque erreur.
               </p>
-
-              <h2 style={{ fontSize: "36px", margin: "10px 0" }}>Bienvenue sur X_Exam</h2>
-
-              <p style={{ maxWidth: "700px", margin: "0 auto 25px", fontSize: "18px", lineHeight: "1.6" }}>
-                Avec X_Exam, entraînez-vous, passez des examens et suivez vos résultats pour mieux
-                préparer votre réussite scolaire.
-              </p>
-
-              <div style={{ display: "flex", justifyContent: "center", gap: "12px", flexWrap: "wrap" }}>
-                <button type="button" onClick={allerExercices} style={primaryButtonStyle}>
-                  📚 Commencer les exercices
+              <div className="row gap wrap">
+                <button className="btn btn-p btn-lg" onClick={ouvrirExercices}>
+                  Commencer les exercices
                 </button>
-
-                <button type="button" onClick={() => setPage("examens")} style={secondaryButtonStyle}>
-                  📝 Voir les examens
-                </button>
-
-                <button type="button" onClick={() => setPage("historique")} style={secondaryButtonStyle}>
-                  📊 Voir mon historique
+                <button className="btn btn-s btn-lg" onClick={ouvrirExamens}>
+                  Voir les examens
                 </button>
               </div>
             </div>
 
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-                gap: "15px",
-                marginBottom: "25px",
-              }}
-            >
-              <div style={statCardStyle}>
-                <div style={statIconStyle}>📚</div>
-                <div style={statNumberStyle}>{statistiques.totalTentatives}</div>
-                <div style={statLabelStyle}>Tentatives réalisées</div>
-              </div>
-
-              <div style={statCardStyle}>
-                <div style={statIconStyle}>🏆</div>
-                <div style={statNumberStyle}>{statistiques.meilleurScore}%</div>
-                <div style={statLabelStyle}>Meilleur score</div>
-              </div>
-
-              <div style={statCardStyle}>
-                <div style={statIconStyle}>📈</div>
-                <div style={statNumberStyle}>{statistiques.moyenne}%</div>
-                <div style={statLabelStyle}>Moyenne des résultats</div>
-              </div>
-            </div>
-
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-                gap: "20px",
-              }}
-            >
-              <div style={cardStyle}>
-                <h3>📚 Entraînement</h3>
-                <p style={{ lineHeight: "1.6" }}>
-                  Choisissez votre classe, votre série et votre matière, puis entraînez-vous avec des
-                  exercices adaptés à votre niveau.
-                </p>
-                <button type="button" onClick={allerExercices} style={primaryButtonStyle}>
-                  S'entraîner
+            {!utilisateur && (
+              <div className="card mt row between wrap gap">
+                <div>
+                  <h2 className="h2 flat">Vous souhaitez créer un examen ?</h2>
+                  <p className="muted flat">
+                    Un compte est nécessaire pour créer et gérer vos examens.
+                  </p>
+                </div>
+                <button className="btn btn-p" onClick={() => setPage("inscription")}>
+                  Créer un compte
                 </button>
               </div>
-
-              <div style={cardStyle}>
-                <h3>📝 Examens</h3>
-                <p style={{ lineHeight: "1.6" }}>
-                  Consultez les examens publics disponibles, répondez aux questions et obtenez votre
-                  résultat automatiquement.
-                </p>
-                <button type="button" onClick={() => setPage("examens")} style={primaryButtonStyle}>
-                  Passer un examen
-                </button>
-              </div>
-
-              <div style={cardStyle}>
-                <h3>➕ Création</h3>
-                <p style={{ lineHeight: "1.6" }}>Créez votre propre examen et ajoutez-y vos questions.</p>
-                <button type="button" onClick={() => setPage("creer_examen")} style={primaryButtonStyle}>
-                  Créer un examen
-                </button>
-              </div>
-
-              <div style={cardStyle}>
-                <h3>📊 Progression</h3>
-                <p style={{ lineHeight: "1.6" }}>
-                  Retrouvez vos résultats précédents dans votre historique et suivez votre progression.
-                </p>
-                <button type="button" onClick={() => setPage("historique")} style={secondaryButtonStyle}>
-                  Consulter l'historique
-                </button>
-              </div>
-            </div>
-
-            <div style={{ ...cardStyle, marginTop: "20px", textAlign: "center" }}>
-              <h3>🎓 Du collège au lycée</h3>
-              <p style={{ lineHeight: "1.6" }}>X_Exam accompagne les élèves de la 6e à la Terminale.</p>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "center",
-                  gap: "10px",
-                  flexWrap: "wrap",
-                  marginTop: "15px",
-                }}
-              >
-                {toutesLesClasses.map((nomClasse) => (
-                  <span key={nomClasse} style={classBadgeStyle}>
-                    {nomClasse}
-                  </span>
-                ))}
-              </div>
-            </div>
+            )}
           </section>
         )}
 
+        {/* CONNEXION */}
         {page === "connexion" && (
-          <section>
-            <button type="button" onClick={allerAccueil} style={backButtonStyle}>
-              ← Retour à l'accueil
-            </button>
+          <section className="card narrow">
+            <h1 className="h1">Connexion</h1>
+            <p className="muted">
+              Connectez-vous pour accéder à la création d'examens.
+            </p>
 
-            <div style={{ ...cardStyle, maxWidth: "550px", margin: "0 auto 20px" }}>
-              <h2>🔐 Connexion à X_Exam</h2>
+            {erreurConnexion && <div className="alert err">{erreurConnexion}</div>}
 
-              <p style={{ lineHeight: "1.6" }}>
-                Connectez-vous pour créer un examen et ajouter vos questions.
-              </p>
+            <div className="form">
+              <Champ label="Email ou téléphone">
+                <input
+                  className="inp"
+                  type="text"
+                  autoComplete="username"
+                  value={identifiantConnexion}
+                  onChange={(e) => setIdentifiantConnexion(e.target.value)}
+                />
+              </Champ>
 
-              <label style={labelStyle}>Email ou téléphone</label>
-              <input
-                type="text"
-                value={identifiantConnexion}
-                onChange={(event) => setIdentifiantConnexion(event.target.value)}
-                placeholder="Votre email ou numéro de téléphone"
-                style={inputStyle}
-              />
-
-              <label style={labelStyle}>Mot de passe</label>
-              <input
-                type="password"
-                value={motDePasseConnexion}
-                onChange={(event) => setMotDePasseConnexion(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    seConnecter();
-                  }
-                }}
-                placeholder="Votre mot de passe"
-                style={inputStyle}
-              />
-
-              {erreurConnexion && (
-                <div style={{ ...errorBoxStyle, marginTop: "20px" }}>{erreurConnexion}</div>
-              )}
+              <Champ label="Mot de passe">
+                <input
+                  className="inp"
+                  type="password"
+                  autoComplete="current-password"
+                  value={motDePasseConnexion}
+                  onChange={(e) => setMotDePasseConnexion(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && connecter()}
+                />
+              </Champ>
 
               <button
-                type="button"
-                onClick={seConnecter}
+                className="btn btn-p"
+                onClick={connecter}
                 disabled={connexionEnCours}
-                style={{
-                  ...primaryButtonStyle,
-                  width: "100%",
-                  marginTop: "20px",
-                  opacity: connexionEnCours ? 0.7 : 1,
-                }}
               >
                 {connexionEnCours ? "Connexion..." : "Se connecter"}
               </button>
 
-              <div
-                style={{
-                  textAlign: "center",
-                  marginTop: "20px",
-                  paddingTop: "20px",
-                  borderTop: "1px solid #e5e7eb",
-                }}
-              >
-                <p>Vous n'avez pas encore de compte ?</p>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    reinitialiserInscription();
-                    setPage("inscription");
-                  }}
-                  style={secondaryButtonStyle}
-                >
-                  Créer un compte
-                </button>
-              </div>
+              <button className="btn btn-l" onClick={() => setPage("inscription")}>
+                Pas encore de compte ? Créer un compte
+              </button>
             </div>
           </section>
         )}
 
+        {/* INSCRIPTION */}
         {page === "inscription" && (
-          <section>
-            <button type="button" onClick={allerAccueil} style={backButtonStyle}>
-              ← Retour à l'accueil
-            </button>
+          <section className="card narrow">
+            <h1 className="h1">Créer un compte</h1>
+            <p className="muted">
+              Inscrivez-vous avec votre email ou votre numéro de téléphone.
+            </p>
 
-            <div style={{ ...cardStyle, maxWidth: "600px", margin: "0 auto 20px" }}>
-              <h2>📝 Créer un compte X_Exam</h2>
+            {erreurInscription && <div className="alert err">{erreurInscription}</div>}
+            {messageInscription && <div className="alert ok">{messageInscription}</div>}
 
-              <p style={{ lineHeight: "1.6", color: "#4b5563" }}>
-                Choisissez votre méthode d'inscription.
-              </p>
+            <div className="form">
+              <Champ label="Email ou téléphone">
+                <input
+                  className="inp"
+                  type="text"
+                  value={identifiantInscription}
+                  onChange={(e) => setIdentifiantInscription(e.target.value)}
+                />
+              </Champ>
 
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(2, 1fr)",
-                  gap: "10px",
-                  margin: "20px 0 25px",
-                }}
-              >
+              <Champ label="Mot de passe">
+                <input
+                  className="inp"
+                  type="password"
+                  autoComplete="new-password"
+                  value={motDePasseInscription}
+                  onChange={(e) => setMotDePasseInscription(e.target.value)}
+                />
+              </Champ>
+
+              <Champ label="Confirmer le mot de passe">
+                <input
+                  className="inp"
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmationMdp}
+                  onChange={(e) => setConfirmationMdp(e.target.value)}
+                />
+              </Champ>
+
+              <div className="row gap wrap">
                 <button
-                  type="button"
-                  onClick={() => {
-                    setTypeInscription("email");
-                    setErreurInscription("");
-                    setSuccesInscription("");
-                  }}
-                  style={{
-                    ...choiceButtonStyle,
-                    padding: "18px 12px",
-                    backgroundColor: typeInscription === "email" ? "#ffedd5" : "white",
-                    border: typeInscription === "email" ? "2px solid #f97316" : "1px solid #fed7aa",
-                  }}
+                  className="btn btn-p"
+                  onClick={() => inscrire("email")}
+                  disabled={inscriptionEnCours}
                 >
-                  📧
-                  <br />
-                  Inscription par email
+                  {inscriptionEnCours ? "Création..." : "S'inscrire par email"}
                 </button>
-
                 <button
-                  type="button"
-                  onClick={() => {
-                    setTypeInscription("telephone");
-                    setErreurInscription("");
-                    setSuccesInscription("");
-                  }}
-                  style={{
-                    ...choiceButtonStyle,
-                    padding: "18px 12px",
-                    backgroundColor: typeInscription === "telephone" ? "#ffedd5" : "white",
-                    border:
-                      typeInscription === "telephone" ? "2px solid #f97316" : "1px solid #fed7aa",
-                  }}
+                  className="btn btn-s"
+                  onClick={() => inscrire("telephone")}
+                  disabled={inscriptionEnCours}
                 >
-                  📱
-                  <br />
-                  Inscription par téléphone
+                  {inscriptionEnCours ? "Création..." : "S'inscrire par téléphone"}
                 </button>
               </div>
 
-              <label style={labelStyle}>Nom</label>
-              <input
-                type="text"
-                value={nomInscription}
-                onChange={(event) => setNomInscription(event.target.value)}
-                placeholder="Votre nom"
-                style={inputStyle}
-              />
-
-              {typeInscription === "email" && (
-                <>
-                  <label style={labelStyle}>Adresse email</label>
-                  <input
-                    type="email"
-                    value={emailInscription}
-                    onChange={(event) => setEmailInscription(event.target.value)}
-                    placeholder="exemple@email.com"
-                    style={inputStyle}
-                  />
-                </>
-              )}
-
-              {typeInscription === "telephone" && (
-                <>
-                  <label style={labelStyle}>Numéro de téléphone</label>
-                  <input
-                    type="tel"
-                    value={telephoneInscription}
-                    onChange={(event) => setTelephoneInscription(event.target.value)}
-                    placeholder="Votre numéro de téléphone"
-                    style={inputStyle}
-                  />
-                </>
-              )}
-
-              <label style={labelStyle}>Mot de passe</label>
-              <input
-                type="password"
-                value={motDePasseInscription}
-                onChange={(event) => setMotDePasseInscription(event.target.value)}
-                placeholder="Choisissez un mot de passe"
-                style={inputStyle}
-              />
-
-              <label style={labelStyle}>Confirmer le mot de passe</label>
-              <input
-                type="password"
-                value={confirmationMotDePasseInscription}
-                onChange={(event) => setConfirmationMotDePasseInscription(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    sinscrire();
-                  }
-                }}
-                placeholder="Répétez votre mot de passe"
-                style={inputStyle}
-              />
-
-              {erreurInscription && (
-                <div style={{ ...errorBoxStyle, marginTop: "20px" }}>{erreurInscription}</div>
-              )}
-
-              {succesInscription && (
-                <div
-                  style={{
-                    padding: "12px",
-                    borderRadius: "8px",
-                    backgroundColor: "#dcfce7",
-                    color: "#166534",
-                    border: "1px solid #86efac",
-                    marginTop: "20px",
-                  }}
-                >
-                  {succesInscription}
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={sinscrire}
-                disabled={inscriptionEnCours}
-                style={{
-                  ...primaryButtonStyle,
-                  width: "100%",
-                  marginTop: "20px",
-                  opacity: inscriptionEnCours ? 0.7 : 1,
-                }}
-              >
-                {inscriptionEnCours ? "Création du compte..." : "Créer mon compte"}
-              </button>
-
-              <div
-                style={{
-                  textAlign: "center",
-                  marginTop: "20px",
-                  paddingTop: "20px",
-                  borderTop: "1px solid #e5e7eb",
-                }}
-              >
-                <p>Vous avez déjà un compte ?</p>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setErreurConnexion("");
-                    setPage("connexion");
-                  }}
-                  style={secondaryButtonStyle}
-                >
-                  Se connecter
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {page === "classes" && (
-          <section>
-            <h2>Choisissez votre classe</h2>
-            <div style={gridStyle}>
-              {toutesLesClasses.map((nomClasse) => (
-                <button
-                  type="button"
-                  key={nomClasse}
-                  onClick={() => choisirClasse(nomClasse)}
-                  style={choiceButtonStyle}
-                >
-                  {nomClasse}
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {page === "series" && (
-          <section>
-            <button type="button" onClick={allerExercices} style={backButtonStyle}>
-              ← Retour aux classes
-            </button>
-
-            <h2>Choisissez votre série</h2>
-
-            <div style={gridStyle}>
-              <button type="button" onClick={() => choisirSerie("scientifique")} style={choiceButtonStyle}>
-                Série scientifique
-              </button>
-
-              <button type="button" onClick={() => choisirSerie("littéraire")} style={choiceButtonStyle}>
-                Série littéraire
+              <button className="btn btn-l" onClick={() => setPage("connexion")}>
+                J'ai déjà un compte
               </button>
             </div>
           </section>
         )}
 
-        {page === "matieres" && (
+        {/* EXERCICES */}
+        {page === "exercices" && (
           <section>
-            <button
-              type="button"
-              onClick={() => (classesCollege.includes(classe) ? allerExercices() : setPage("series"))}
-              style={backButtonStyle}
-            >
-              ← Retour
-            </button>
+            {!(exercicesDemarres && !resultat) && !resultat && (
+              <div className="card">
+                <h1 className="h1">Exercices</h1>
+                <p className="muted">
+                  Choisissez votre classe et votre matière pour démarrer une série.
+                </p>
 
-            <h2>
-              {classe}
-              {serie ? " - " + serie : ""}
-            </h2>
+                <div className="form">
+                  <Champ label="Classe">
+                    <select
+                      className="inp"
+                      value={classe}
+                      onChange={(e) => {
+                        setClasse(e.target.value);
+                        setSerie("");
+                        setMatiere("");
+                        setExercices([]);
+                        setErreur("");
+                      }}
+                    >
+                      <option value="">Choisir une classe</option>
+                      {CLASSES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </Champ>
 
-            <p>Choisissez une matière :</p>
-
-            <div style={gridStyle}>
-              {getMatieres().map((nomMatiere) => (
-                <button
-                  type="button"
-                  key={nomMatiere}
-                  onClick={() => choisirMatiere(nomMatiere)}
-                  style={choiceButtonStyle}
-                >
-                  {nomMatiere}
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {page === "questions" && (
-          <section>
-            <button type="button" onClick={retourAuxMatieres} style={backButtonStyle}>
-              ← Retour aux matières
-            </button>
-
-            <h2>
-              {matiere} - {classe}
-              {serie ? " - " + serie : ""}
-            </h2>
-
-            {chargement && (
-              <div style={cardStyle}>
-                <p>Chargement des exercices...</p>
-              </div>
-            )}
-
-            {erreur && (
-              <div style={{ ...cardStyle, border: "1px solid #dc2626" }}>
-                <p>{erreur}</p>
-              </div>
-            )}
-
-            {!chargement && !erreur && exercices.length === 0 && (
-              <div style={cardStyle}>
-                <p>Aucun exercice disponible.</p>
-              </div>
-            )}
-
-            {!chargement && exercice && (
-              <div style={cardStyle}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    marginBottom: "20px",
-                    gap: "10px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <strong>
-                    Question {exerciceActuel + 1} / {exercices.length}
-                  </strong>
-                  <span>{exercice.chapitre}</span>
-                </div>
-
-                <h3 style={{ lineHeight: "1.5" }}>{exercice.texte}</h3>
-
-                <div style={{ display: "grid", gap: "12px", marginTop: "25px" }}>
-                  {[
-                    ["A", exercice.option_a],
-                    ["B", exercice.option_b],
-                    ["C", exercice.option_c],
-                    ["D", exercice.option_d],
-                  ].map(([lettre, option]) => {
-                    const selectionnee = reponses[exercice.id] === lettre;
-                    const dejaRepondu = Boolean(reponses[exercice.id]);
-
-                    return (
-                      <button
-                        type="button"
-                        key={lettre}
-                        onClick={() => choisirReponse(exercice.id, lettre)}
-                        disabled={dejaRepondu}
-                        style={{
-                          ...optionButtonStyle,
-                          backgroundColor: selectionnee ? "#ffedd5" : "white",
-                          borderColor: selectionnee ? "#f97316" : "#d1d5db",
-                          cursor: dejaRepondu ? "not-allowed" : "pointer",
-                          opacity: dejaRepondu && !selectionnee ? 0.65 : 1,
+                  {estLycee && (
+                    <Champ label="Série">
+                      <select
+                        className="inp"
+                        value={serie}
+                        onChange={(e) => {
+                          setSerie(e.target.value);
+                          setMatiere("");
+                          setExercices([]);
                         }}
                       >
-                        <strong>{lettre}.</strong> {option}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {reponses[exercice.id] && (
-                  <p style={{ marginTop: "15px", fontWeight: "bold", color: "#ea580c" }}>
-                    Réponse enregistrée : {reponses[exercice.id]}
-                  </p>
-                )}
-
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    marginTop: "30px",
-                    gap: "10px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={exercicePrecedent}
-                    disabled={exerciceActuel === 0}
-                    style={secondaryButtonStyle}
-                  >
-                    ← Précédent
-                  </button>
-
-                  {exerciceActuel < exercices.length - 1 ? (
-                    <button
-                      type="button"
-                      onClick={exerciceSuivant}
-                      disabled={!reponses[exercice.id]}
-                      style={primaryButtonStyle}
-                    >
-                      Suivant →
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={corrigerExercices}
-                      disabled={correctionEnCours || !reponses[exercice.id]}
-                      style={primaryButtonStyle}
-                    >
-                      {correctionEnCours ? "Correction..." : "Terminer et corriger"}
-                    </button>
+                        <option value="">Choisir une série</option>
+                        <option value="scientifique">Scientifique</option>
+                        <option value="littéraire">Littéraire</option>
+                      </select>
+                    </Champ>
                   )}
+
+                  {classe && (!estLycee || serie) && (
+                    <Champ label="Matière">
+                      <select
+                        className="inp"
+                        value={matiere}
+                        onChange={(e) => {
+                          setMatiere(e.target.value);
+                          setExercices([]);
+                        }}
+                      >
+                        <option value="">Choisir une matière</option>
+                        {obtenirMatieres().map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </Champ>
+                  )}
+
+                  <button
+                    className="btn btn-p"
+                    onClick={chargerExercices}
+                    disabled={chargement}
+                  >
+                    {chargement ? "Chargement..." : "Charger les exercices"}
+                  </button>
                 </div>
+
+                {erreur && <div className="alert err mt">{erreur}</div>}
               </div>
             )}
-          </section>
-        )}
 
-        {page === "resultat" && resultat && (
-          <section>
-            <div style={cardStyle}>
-              <h2>Résultat</h2>
-
-              <div style={{ fontSize: "30px", fontWeight: "bold", margin: "20px 0", color: "#ea580c" }}>
-                {resultat.score}
+            {exercices.length > 0 && !exercicesDemarres && !resultat && (
+              <div className="mt">
+                <PorteConsigne
+                  titre={`Série d'exercices — ${matiere}`}
+                  detail={`${exercices.length} question(s) · ${classe}${
+                    serie ? ` · ${serie}` : ""
+                  }`}
+                  onDemarrer={() => setExercicesDemarres(true)}
+                />
               </div>
-
-              <p>
-                Pourcentage : <strong>{resultat.pourcentage}%</strong>
-              </p>
-
-              <p>
-                Questions :{" "}
-                <strong>
-                  {resultat.questions_repondues} / {resultat.total_questions}
-                </strong>
-              </p>
-
-              <p>
-                Bonnes réponses : <strong>{resultat.bonnes_reponses}</strong>
-              </p>
-
-              <p>
-                Mauvaises réponses : <strong>{resultat.mauvaises_reponses}</strong>
-              </p>
-            </div>
-
-            {resultat.corrections && resultat.corrections.length > 0 && (
-              <section>
-                <h2>Corrections</h2>
-
-                {resultat.corrections.map((correction, index) => (
-                  <div key={index} style={cardStyle}>
-                    <h3>Question {index + 1}</h3>
-                    <p>
-                      <strong>Question :</strong> {correction.question}
-                    </p>
-                    <p>
-                      <strong>Votre réponse :</strong> {correction.reponse_donnee}
-                    </p>
-                    <p>
-                      <strong>Bonne réponse :</strong> {correction.bonne_reponse}
-                    </p>
-                    <p>
-                      <strong>Explication :</strong> {correction.explication}
-                    </p>
-                  </div>
-                ))}
-              </section>
             )}
 
-            <button type="button" onClick={retourAuxMatieres} style={primaryButtonStyle}>
-              ← Retour aux matières
-            </button>
-          </section>
-        )}
+            {exercices.length > 0 && exercicesDemarres && !resultat && (
+              <Questionnaire
+                items={exercices}
+                index={exerciceActuel}
+                setIndex={setExerciceActuel}
+                choix={reponses}
+                onChoisir={choisirReponse}
+                onTerminer={corrigerExercices}
+                enCours={correctionEnCours}
+                erreur={erreur}
+                entete={
+                  <>
+                    <h2 className="h2 flat">Exercices</h2>
+                    <span className="muted">{matiere}</span>
+                  </>
+                }
+              />
+            )}
 
-        {page === "examens" && (
-          <section>
-            <h2>Examens publics</h2>
+            {resultat && (
+              <div className="card">
+                <h1 className="h1 center-t">Résultat</h1>
+                <Score resultat={resultat} />
 
-            <div style={{ ...cardStyle, marginBottom: "25px" }}>
-              <h3 style={{ marginTop: 0 }}>🔎 Rechercher un examen</h3>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                  gap: "15px",
-                }}
-              >
-                <input
-                  type="text"
-                  value={rechercheExamen}
-                  onChange={(event) => setRechercheExamen(event.target.value)}
-                  placeholder="Titre ou description..."
-                  style={inputStyle}
+                <Correction
+                  elements={construireCorrections(
+                    exercices,
+                    reponses,
+                    resultat,
+                    "exercice_id"
+                  )}
                 />
 
+                <div className="mt">
+                  <button className="btn btn-p" onClick={ouvrirExercices}>
+                    Refaire des exercices
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* EXAMENS */}
+        {page === "examens" && (
+          <section>
+            <div className="card">
+              <div className="row between wrap gap">
+                <div>
+                  <h1 className="h1 flat">Examens</h1>
+                  <p className="muted">Consultez les examens disponibles.</p>
+                </div>
+                {utilisateur && (
+                  <button className="btn btn-p" onClick={ouvrirCreationExamen}>
+                    Créer un examen
+                  </button>
+                )}
+              </div>
+
+              <div className="filters">
+                <input
+                  className="inp"
+                  type="search"
+                  value={rechercheExamen}
+                  onChange={(e) => setRechercheExamen(e.target.value)}
+                  placeholder="Rechercher un examen"
+                />
                 <select
+                  className="inp"
                   value={filtreClasseExamen}
-                  onChange={(event) => setFiltreClasseExamen(event.target.value)}
-                  style={inputStyle}
+                  onChange={(e) => setFiltreClasseExamen(e.target.value)}
                 >
                   <option value="">Toutes les classes</option>
-                  {toutesLesClasses.map((nomClasse) => (
-                    <option key={nomClasse} value={nomClasse}>
-                      {nomClasse}
+                  {CLASSES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "15px",
-                  flexWrap: "wrap",
-                  marginTop: "18px",
-                }}
-              >
-                <p style={{ margin: 0, color: "#6b7280" }}>
-                  <strong>{examensFiltres.length}</strong> examen{examensFiltres.length !== 1 ? "s" : ""}{" "}
-                  trouvé{examensFiltres.length !== 1 ? "s" : ""}
-                </p>
-
-                {(rechercheExamen || filtreClasseExamen) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRechercheExamen("");
-                      setFiltreClasseExamen("");
-                    }}
-                    style={secondaryButtonStyle}
-                  >
-                    Réinitialiser les filtres
-                  </button>
-                )}
-              </div>
+              {erreurExamens && <div className="alert err mt">{erreurExamens}</div>}
+              {erreurSuppression && (
+                <div className="alert err mt">{erreurSuppression}</div>
+              )}
             </div>
 
-            {chargementExamens && (
-              <div style={cardStyle}>
-                <p>Chargement des examens...</p>
+            {chargementExamens || chargementQuestionsExamen ? (
+              <div className="card mt center-t">
+                <p className="flat">
+                  {chargementExamens
+                    ? "Chargement des examens..."
+                    : "Chargement des questions..."}
+                </p>
               </div>
-            )}
-
-            {erreurExamens && (
-              <div style={{ ...cardStyle, border: "1px solid #dc2626" }}>
-                <p>{erreurExamens}</p>
+            ) : examensFiltres.length === 0 ? (
+              <div className="card mt center-t">
+                <p className="flat">Aucun examen ne correspond à votre recherche.</p>
               </div>
-            )}
-
-            {!chargementExamens && !erreurExamens && examens.length === 0 && (
-              <div style={cardStyle}>
-                <p>Aucun examen public disponible pour le moment.</p>
-              </div>
-            )}
-
-            {!chargementExamens && !erreurExamens && examens.length > 0 && examensFiltres.length === 0 && (
-              <div style={cardStyle}>
-                <h3>Aucun examen trouvé</h3>
-                <p>Aucun examen ne correspond à votre recherche ou à votre filtre.</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRechercheExamen("");
-                    setFiltreClasseExamen("");
-                  }}
-                  style={primaryButtonStyle}
-                >
-                  Afficher tous les examens
-                </button>
-              </div>
-            )}
-
-            {!chargementExamens && !erreurExamens && examensFiltres.length > 0 && (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-                  gap: "20px",
-                }}
-              >
+            ) : (
+              <div className="grid mt">
                 {examensFiltres.map((examen) => (
-                  <div key={examen.id} style={cardStyle}>
-                    <h3>{examen.titre}</h3>
-                    {examen.description && <p>{examen.description}</p>}
-                    <p>
-                      Classe : <strong>{examen.classe}</strong>
+                  <article key={examen.id} className="card exam">
+                    <h2 className="h2 flat">{texte(examen.titre) || "Examen sans titre"}</h2>
+                    <p className="muted">
+                      {texte(examen.description) || "Aucune description."}
                     </p>
-                    <p>
-                      Statut : <strong>{examen.public ? "Public" : "Privé"}</strong>
-                    </p>
-                    <button type="button" onClick={() => ouvrirExamen(examen)} style={primaryButtonStyle}>
-                      Ouvrir l'examen
-                    </button>
-                  </div>
+
+                    <div className="row gap wrap">
+                      <span className="tag">{texte(examen.classe) || "Classe non précisée"}</span>
+                      <span className="tag">{examen.public ? "Public" : "Privé"}</span>
+                    </div>
+
+                    <div className="row gap wrap mt">
+                      <button
+                        className="btn btn-p"
+                        onClick={() => selectionnerExamen(examen)}
+                      >
+                        Passer l'examen
+                      </button>
+
+                      {estProprietaireExamen(examen) && (
+                        <>
+                          <button
+                            className="btn btn-s"
+                            onClick={() => preparerModificationExamen(examen)}
+                          >
+                            Modifier
+                          </button>
+                          <button
+                            className="btn btn-d"
+                            disabled={suppressionEnCours}
+                            onClick={() => supprimerExamen(examen)}
+                          >
+                            Supprimer
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </article>
                 ))}
               </div>
             )}
           </section>
         )}
 
-        {page === "creer_examen" && (
-          <section>
-            <button type="button" onClick={allerAccueil} style={backButtonStyle}>
-              ← Retour à l'accueil
-            </button>
+        {/* CRÉER UN EXAMEN */}
+        {page === "creer-examen" && (
+          <section className="card narrow">
+            <h1 className="h1">Créer un examen</h1>
 
-            <h2>Créer un examen</h2>
-
-            {!utilisateur && (
-              <div style={{ ...cardStyle, border: "1px solid #f59e0b", backgroundColor: "#fffbeb" }}>
-                <h3>🔐 Connexion requise</h3>
-                <p style={{ lineHeight: "1.6" }}>
-                  Pour créer un examen,
-                  vous devez être connecté.
-                </p>
-                <button type="button" onClick={() => setPage("connexion")} style={primaryButtonStyle}>
-                  Se connecter
-                </button>
+            {!utilisateur ? (
+              <div className="alert err">
+                Vous devez être connecté pour créer un examen.
               </div>
-            )}
-
-            {utilisateur && (
+            ) : (
               <>
-                <div style={cardStyle}>
-                  <p style={{ lineHeight: "1.6" }}>
-                    Vous êtes connecté en tant que{" "}
-                    <strong>
-                      {utilisateur.nom || utilisateur.email || utilisateur.telephone || "utilisateur"}
-                    </strong>
-                    .
-                  </p>
+                {erreurCreationExamen && (
+                  <div className="alert err">{erreurCreationExamen}</div>
+                )}
 
-                  <p style={{ lineHeight: "1.6" }}>
-                    Créez votre examen puis
-                    ajoutez vos questions. Le
-                    backend déterminera
-                    automatiquement
-                    l'utilisateur de l'examen.
-                  </p>
+                <div className="form">
+                  <Champ label="Titre de l'examen">
+                    <input
+                      className="inp"
+                      type="text"
+                      value={titreExamen}
+                      onChange={(e) => setTitreExamen(e.target.value)}
+                      placeholder="Exemple : Physique-Chimie, premier trimestre"
+                    />
+                  </Champ>
 
-                  <label style={labelStyle}>Titre de l'examen</label>
-                  <input
-                    type="text"
-                    value={titreExamen}
-                    onChange={(event) => setTitreExamen(event.target.value)}
-                    placeholder="Exemple : Examen de mathématiques - 3e"
-                    style={inputStyle}
-                  />
+                  <Champ label="Description">
+                    <textarea
+                      className="inp"
+                      rows={4}
+                      value={descriptionExamen}
+                      onChange={(e) => setDescriptionExamen(e.target.value)}
+                    />
+                  </Champ>
 
-                  <label style={labelStyle}>Description</label>
-                  <textarea
-                    value={descriptionExamen}
-                    onChange={(event) => setDescriptionExamen(event.target.value)}
-                    placeholder="Description de l'examen..."
-                    style={{ ...inputStyle, minHeight: "100px", resize: "vertical" }}
-                  />
+                  <Champ label="Classe">
+                    <select
+                      className="inp"
+                      value={classeExamen}
+                      onChange={(e) => setClasseExamen(e.target.value)}
+                    >
+                      <option value="">Choisir une classe</option>
+                      {CLASSES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </Champ>
 
-                  <label style={labelStyle}>Classe</label>
-                  <select
-                    value={classeExamen}
-                    onChange={(event) => setClasseExamen(event.target.value)}
-                    style={inputStyle}
-                  >
-                    <option value="">Sélectionner une classe</option>
-                    {toutesLesClasses.map((nomClasse) => (
-                      <option key={nomClasse} value={nomClasse}>
-                        {nomClasse}
-                      </option>
-                    ))}
-                  </select>
-
-                  <label
-                    style={{ ...labelStyle, display: "flex", alignItems: "center", gap: "10px", cursor: "pointer" }}
-                  >
+                  <label className="check">
                     <input
                       type="checkbox"
                       checked={publicExamen}
-                      onChange={(event) => setPublicExamen(event.target.checked)}
+                      onChange={(e) => setPublicExamen(e.target.checked)}
                     />
-                    Rendre cet examen public
+                    <span>Examen public</span>
                   </label>
 
-                  {erreurCreationExamen && (
-                    <div style={{ ...errorBoxStyle, marginTop: "20px" }}>{erreurCreationExamen}</div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={creerExamen}
-                    disabled={creationExamenEnCours}
-                    style={{
-                      ...primaryButtonStyle,
-                      marginTop: "20px",
-                      opacity: creationExamenEnCours ? 0.7 : 1,
-                    }}
-                  >
-                    {creationExamenEnCours ? "Création..." : "Créer l'examen"}
-                  </button>
-                </div>
-
-                {examenCree && (
-                  <div style={{ ...cardStyle, border: "2px solid #16a34a" }}>
-                    <h3 style={{ color: "#15803d" }}>✅ Examen créé avec succès</h3>
-                    <p>
-                      <strong>ID :</strong> {examenCree.id}
-                    </p>
-                    <p>
-                      <strong>Titre :</strong> {examenCree.titre}
-                    </p>
-                    <p>
-                      <strong>Classe :</strong> {examenCree.classe}
-                    </p>
-                    <p>
-                      <strong>Public :</strong> {examenCree.public ? "Oui" : "Non"}
-                    </p>
-                    <p>L'examen est maintenant prêt à recevoir des questions.</p>
-                  </div>
-                )}
-
-                {examenCree && (
-                  <div style={cardStyle}>
-                    <h2>➕ Ajouter une question</h2>
-
-                    <label style={labelStyle}>Question</label>
-                    <textarea
-                      value={texteQuestion}
-                      onChange={(event) => setTexteQuestion(event.target.value)}
-                      placeholder="Écrivez la question..."
-                      style={{ ...inputStyle, minHeight: "100px", resize: "vertical" }}
-                    />
-
-                    <label style={labelStyle}>Option A</label>
-                    <input
-                      type="text"
-                      value={optionA}
-                      onChange={(event) => setOptionA(event.target.value)}
-                      style={inputStyle}
-                    />
-
-                    <label style={labelStyle}>Option B</label>
-                    <input
-                      type="text"
-                      value={optionB}
-                      onChange={(event) => setOptionB(event.target.value)}
-                      style={inputStyle}
-                    />
-
-                    <label style={labelStyle}>Option C</label>
-                    <input
-                      type="text"
-                      value={optionC}
-                      onChange={(event) => setOptionC(event.target.value)}
-                      style={inputStyle}
-                    />
-
-                    <label style={labelStyle}>Option D</label>
-                    <input
-                      type="text"
-                      value={optionD}
-                      onChange={(event) => setOptionD(event.target.value)}
-                      style={inputStyle}
-                    />
-
-                    <label style={labelStyle}>Bonne réponse</label>
-                    <select
-                      value={bonneReponse}
-                      onChange={(event) => setBonneReponse(event.target.value)}
-                      style={inputStyle}
-                    >
-                      <option value="">Sélectionner la bonne réponse</option>
-                      <option value="A">A</option>
-                      <option value="B">B</option>
-                      <option value="C">C</option>
-                      <option value="D">D</option>
-                    </select>
-
-                    <label style={labelStyle}>Explication (facultatif)</label>
-                    <textarea
-                      value={explicationQuestion}
-                      onChange={(event) => setExplicationQuestion(event.target.value)}
-                      placeholder="Explication de la réponse..."
-                      style={{ ...inputStyle, minHeight: "100px", resize: "vertical" }}
-                    />
-
-                    {erreurAjoutQuestion && (
-                      <div style={{ ...errorBoxStyle, marginTop: "20px" }}>{erreurAjoutQuestion}</div>
-                    )}
-
+                  <div className="row gap wrap">
                     <button
-                      type="button"
-                      onClick={ajouterQuestion}
-                      disabled={ajoutQuestionEnCours}
-                      style={{
-                        ...primaryButtonStyle,
-                        marginTop: "20px",
-                        opacity: ajoutQuestionEnCours ? 0.7 : 1,
-                      }}
+                      className="btn btn-p"
+                      onClick={creerExamen}
+                      disabled={creationExamenEnCours}
                     >
-                      {ajoutQuestionEnCours ? "Ajout..." : "Ajouter la question"}
+                      {creationExamenEnCours ? "Création..." : "Créer l'examen"}
+                    </button>
+                    <button className="btn btn-s" onClick={ouvrirExamens}>
+                      Annuler
                     </button>
                   </div>
-                )}
+                </div>
               </>
             )}
           </section>
         )}
 
-        {page === "examen_questions" && (
-          <section>
-            <button type="button" onClick={retourAuxExamens} style={backButtonStyle}>
-              ← Retour aux examens
-            </button>
+        {/* MODIFIER UN EXAMEN */}
+        {page === "modifier-examen" && (
+          <section className="card narrow">
+            <h1 className="h1">Modifier l'examen</h1>
 
-            {examenSelectionne && (
-              <div style={cardStyle}>
-                <h2>{examenSelectionne.titre}</h2>
-                {examenSelectionne.description && <p>{examenSelectionne.description}</p>}
-                <p>
-                  Classe : <strong>{examenSelectionne.classe}</strong>
-                </p>
-              </div>
-            )}
-
-            {chargementQuestionsExamen && (
-              <div style={cardStyle}>
-                <p>Chargement des questions...</p>
-              </div>
-            )}
-
-            {erreurQuestionsExamen && (
-              <div style={{ ...cardStyle, border: "1px solid #dc2626" }}>
-                <p>{erreurQuestionsExamen}</p>
-              </div>
-            )}
-
-            {!chargementQuestionsExamen && !erreurQuestionsExamen && questionExamen && (
-              <div style={cardStyle}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    marginBottom: "20px",
-                    gap: "10px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <strong>
-                    Question {questionExamenActuelle + 1} / {questionsExamen.length}
-                  </strong>
-                  <span>Examen public</span>
-                </div>
-
-                <h3 style={{ lineHeight: "1.6" }}>{questionExamen.texte}</h3>
-
-                <div style={{ display: "grid", gap: "12px", marginTop: "25px" }}>
-                  {[
-                    ["A", questionExamen.option_a],
-                    ["B", questionExamen.option_b],
-                    ["C", questionExamen.option_c],
-                    ["D", questionExamen.option_d],
-                  ].map(([lettre, option]) => {
-                    const selectionnee = reponsesExamen[questionExamen.id] === lettre;
-                    const dejaRepondu = Boolean(reponsesExamen[questionExamen.id]);
-
-                    return (
-                      <button
-                        type="button"
-                        key={lettre}
-                        onClick={() => choisirReponseExamen(questionExamen.id, lettre)}
-                        disabled={dejaRepondu}
-                        style={{
-                          ...optionButtonStyle,
-                          backgroundColor: selectionnee ? "#ffedd5" : "white",
-                          borderColor: selectionnee ? "#f97316" : "#d1d5db",
-                          cursor: dejaRepondu ? "not-allowed" : "pointer",
-                          opacity: dejaRepondu && !selectionnee ? 0.65 : 1,
-                        }}
-                      >
-                        <strong>{lettre}.</strong> {option}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {reponsesExamen[questionExamen.id] && (
-                  <p style={{ marginTop: "15px", fontWeight: "bold", color: "#ea580c" }}>
-                    Réponse enregistrée : {reponsesExamen[questionExamen.id]}
-                  </p>
+            {!examenEnModification ? (
+              <div className="alert err">Aucun examen sélectionné.</div>
+            ) : (
+              <>
+                {erreurModification && (
+                  <div className="alert err">{erreurModification}</div>
                 )}
 
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    marginTop: "30px",
-                    gap: "10px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={questionExamenPrecedente}
-                    disabled={questionExamenActuelle === 0}
-                    style={secondaryButtonStyle}
-                  >
-                    ← Précédente
-                  </button>
+                <div className="form">
+                  <Champ label="Titre de l'examen">
+                    <input
+                      className="inp"
+                      type="text"
+                      value={titreModif}
+                      onChange={(e) => setTitreModif(e.target.value)}
+                    />
+                  </Champ>
 
-                  {questionExamenActuelle < questionsExamen.length - 1 ? (
-                    <button
-                      type="button"
-                      onClick={questionExamenSuivante}
-                      disabled={!reponsesExamen[questionExamen.id]}
-                      style={primaryButtonStyle}
+                  <Champ label="Description">
+                    <textarea
+                      className="inp"
+                      rows={4}
+                      value={descriptionModif}
+                      onChange={(e) => setDescriptionModif(e.target.value)}
+                    />
+                  </Champ>
+
+                  <Champ label="Classe">
+                    <select
+                      className="inp"
+                      value={classeModif}
+                      onChange={(e) => setClasseModif(e.target.value)}
                     >
-                      Suivante →
+                      <option value="">Choisir une classe</option>
+                      {CLASSES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </Champ>
+
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={publicModif}
+                      onChange={(e) => setPublicModif(e.target.checked)}
+                    />
+                    <span>Examen public</span>
+                  </label>
+
+                  <div className="row gap wrap">
+                    <button
+                      className="btn btn-p"
+                      onClick={modifierExamen}
+                      disabled={modificationEnCours}
+                    >
+                      {modificationEnCours ? "Enregistrement..." : "Enregistrer"}
                     </button>
-                  ) : (
                     <button
-                      type="button"
-                      onClick={terminerExamen}
-                      disabled={correctionExamenEnCours || !reponsesExamen[questionExamen.id]}
-                      style={primaryButtonStyle}
+                      className="btn btn-s"
+                      onClick={() => {
+                        setExamenEnModification(null);
+                        setPage("examens");
+                      }}
                     >
-                      {correctionExamenEnCours ? "Correction..." : "Terminer l'examen"}
+                      Annuler
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
+        {/* AJOUTER UNE QUESTION */}
+        {page === "ajouter-question" && (
+          <section className="card narrow">
+            <h1 className="h1">Ajouter une question</h1>
+
+            {examenCree && (
+              <div className="info">
+                <div>
+                  <strong>Examen :</strong> {texte(examenCree.titre)}
+                </div>
+                <div>
+                  <strong>Classe :</strong> {texte(examenCree.classe)}
+                </div>
+                <div>
+                  <strong>Questions ajoutées :</strong> {nbQuestionsAjoutees}
+                </div>
+              </div>
+            )}
+
+            {erreurAjoutQuestion && (
+              <div className="alert err">{erreurAjoutQuestion}</div>
+            )}
+
+            <div className="form">
+              <Champ label="Question">
+                <textarea
+                  className="inp"
+                  rows={4}
+                  value={texteQuestion}
+                  onChange={(e) => setTexteQuestion(e.target.value)}
+                />
+              </Champ>
+
+              {[
+                ["Proposition A", optionA, setOptionA],
+                ["Proposition B", optionB, setOptionB],
+                ["Proposition C", optionC, setOptionC],
+                ["Proposition D", optionD, setOptionD],
+              ].map(([label, valeur, setter]) => (
+                <Champ key={label} label={label}>
+                  <input
+                    className="inp"
+                    type="text"
+                    value={valeur}
+                    onChange={(e) => setter(e.target.value)}
+                  />
+                </Champ>
+              ))}
+
+              <Champ label="Bonne réponse">
+                <select
+                  className="inp"
+                  value={bonneReponse}
+                  onChange={(e) => setBonneReponse(e.target.value)}
+                >
+                  <option value="">Choisir la bonne réponse</option>
+                  {LETTRES.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </Champ>
+
+              <Champ label="Explication de la réponse (facultative)">
+                <textarea
+                  className="inp"
+                  rows={4}
+                  value={explicationQuestion}
+                  onChange={(e) => setExplicationQuestion(e.target.value)}
+                />
+              </Champ>
+
+              <div className="row gap wrap">
+                <button
+                  className="btn btn-p"
+                  onClick={ajouterQuestion}
+                  disabled={ajoutQuestionEnCours}
+                >
+                  {ajoutQuestionEnCours ? "Ajout..." : "Ajouter la question"}
+                </button>
+                <button className="btn btn-s" onClick={terminerCreationExamen}>
+                  Terminer
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* PASSER UN EXAMEN */}
+        {page === "passer-examen" &&
+          (chargementQuestionsExamen ? (
+            <div className="card center-t">
+              <p className="flat">Chargement des questions...</p>
+            </div>
+          ) : questionsExamen.length === 0 ? (
+            <div className="card narrow">
+              <h1 className="h1">{texte(examenSelectionne?.titre) || "Examen"}</h1>
+              <div className="alert err">Cet examen ne contient aucune question.</div>
+              <button className="btn btn-p" onClick={ouvrirExamens}>
+                Retour aux examens
+              </button>
+            </div>
+          ) : !examenDemarre ? (
+            <PorteConsigne
+              titre={texte(examenSelectionne?.titre) || "Examen"}
+              detail={`${questionsExamen.length} question(s) · ${texte(
+                examenSelectionne?.classe
+              )}`}
+              onDemarrer={() => setExamenDemarre(true)}
+            />
+          ) : (
+            <Questionnaire
+              items={questionsExamen}
+              index={questionExamenActuelle}
+              setIndex={setQuestionExamenActuelle}
+              choix={reponsesExamen}
+              onChoisir={choisirReponseExamen}
+              onTerminer={corrigerExamen}
+              enCours={correctionExamenEnCours}
+              erreur={erreurQuestionsExamen}
+              entete={
+                <>
+                  <h1 className="h2 flat">{texte(examenSelectionne?.titre)}</h1>
+                  <span className="muted">
+                    Classe : {texte(examenSelectionne?.classe)}
+                  </span>
+                </>
+              }
+            />
+          ))}
+
+        {/* RÉSULTAT EXAMEN */}
+        {page === "resultat-examen" && (
+          <section className="card">
+            <h1 className="h1 center-t flat">Résultat de l'examen</h1>
+            <p className="center-t muted">{texte(examenSelectionne?.titre)}</p>
+
+            {resultatExamen ? (
+              <>
+                <Score resultat={resultatExamen} />
+                <Correction
+                  elements={construireCorrections(
+                    questionsExamen,
+                    reponsesExamen,
+                    resultatExamen,
+                    "question_id"
+                  )}
+                />
+              </>
+            ) : (
+              <p>Aucun résultat disponible.</p>
+            )}
+
+            <div className="mt">
+              <button className="btn btn-p" onClick={ouvrirExamens}>
+                Retour aux examens
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* HISTORIQUE */}
+        {page === "historique" &&
+          (() => {
+            const entrees = historique
+              .map((element, index) => ({ element, index }))
+              .filter(
+                ({ element }) =>
+                  filtreHistorique === "Tous" || element.type === filtreHistorique
+              );
+
+            const scores = historique
+              .map((e) => obtenirPourcentage(e.resultat))
+              .filter((p) => p !== null && p !== undefined);
+
+            const moyenne = scores.length
+              ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length)
+              : null;
+            const meilleur = scores.length ? Math.max(...scores) : null;
+
+            return (
+              <section className="card">
+                <div className="row between wrap gap">
+                  <h1 className="h1 flat">Historique</h1>
+                  {historique.length > 0 && (
+                    <button className="btn btn-s" onClick={viderHistorique}>
+                      Tout effacer
                     </button>
                   )}
                 </div>
-              </div>
-            )}
-          </section>
-        )}
 
-        {page === "resultat_examen" && resultatExamen && (
-          <section>
-            <div style={cardStyle}>
-              <h2>Résultat de l'examen</h2>
-
-              <h3 style={{ fontSize: "32px", margin: "20px 0", color: "#ea580c" }}>
-                {resultatExamen.score}
-              </h3>
-
-              <p>
-                Pourcentage : <strong>{resultatExamen.pourcentage}%</strong>
-              </p>
-
-              <p>
-                Nombre de questions : <strong>{resultatExamen.totalQuestions}</strong>
-              </p>
-
-              <p>
-                Bonnes réponses : <strong>{resultatExamen.bonnesReponses}</strong>
-              </p>
-
-              <p>
-                Mauvaises réponses : <strong>{resultatExamen.mauvaisesReponses}</strong>
-              </p>
-            </div>
-
-            <h2>Correction de l'examen</h2>
-
-            {resultatExamen.corrections.map((correction, index) => (
-              <div key={correction.question.id} style={cardStyle}>
-                <h3>Question {index + 1}</h3>
-                <p>
-                  <strong>{correction.question.texte}</strong>
-                </p>
-                <p>
-                  Votre réponse : <strong>{correction.reponseDonnee}</strong>
-                </p>
-                <p>
-                  Résultat : <strong>{correction.estCorrecte ? "Correcte" : "Incorrecte"}</strong>
-                </p>
-                {correction.bonneReponse && (
-                  <p>
-                    Bonne réponse : <strong>{correction.bonneReponse}</strong>
-                  </p>
-                )}
-                {correction.explication && <p>Explication : {correction.explication}</p>}
-              </div>
-            ))}
-
-            <button type="button" onClick={retourAuxExamens} style={primaryButtonStyle}>
-              ← Retour aux examens
-            </button>
-          </section>
-        )}
-
-        {page === "historique" && (
-          <section>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "15px",
-                flexWrap: "wrap",
-                marginBottom: "20px",
-              }}
-            >
-              <div>
-                <h2 style={{ marginBottom: "5px" }}>Historique des résultats</h2>
-                <p style={{ marginTop: 0 }}>Vos résultats sont enregistrés uniquement sur cet appareil.</p>
-              </div>
-
-              {historique.length > 0 && (
-                <button type="button" onClick={effacerHistorique} style={dangerButtonStyle}>
-                  Effacer l'historique
-                </button>
-              )}
-            </div>
-
-            {historique.length === 0 ? (
-              <div style={cardStyle}>
-                <h3>Aucun résultat enregistré</h3>
-                <p>Lorsque vous terminerez un exercice ou un examen, votre résultat apparaîtra ici.</p>
-                <button type="button" onClick={allerExercices} style={primaryButtonStyle}>
-                  Commencer les exercices
-                </button>
-              </div>
-            ) : (
-              <div>
-                {historique.map((element) => {
-                  const dateFormatee = new Date(element.date).toLocaleString("fr-FR");
-
-                  return (
-                    <div key={element.id} style={cardStyle}>
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "flex-start",
-                          gap: "15px",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div>
-                          <span
-                            style={{
-                              display: "inline-block",
-                              padding: "5px 10px",
-                              borderRadius: "20px",
-                              backgroundColor: "#ffedd5",
-                              color: "#c2410c",
-                              fontSize: "13px",
-                              fontWeight: "bold",
-                              marginBottom: "10px",
-                            }}
-                          >
-                            {element.type}
-                          </span>
-
-                          <h3 style={{ margin: "5px 0" }}>{element.titre}</h3>
-
-                          {element.classe && (
-                            <p>
-                              Classe : <strong>{element.classe}</strong>
-                            </p>
-                          )}
-
-                          {element.serie && (
-                            <p>
-                              Série : <strong>{element.serie}</strong>
-                            </p>
-                          )}
-
-                          {element.matiere && (
-                            <p>
-                              Matière : <strong>{element.matiere}</strong>
-                            </p>
-                          )}
-
-                          <p style={{ color: "#6b7280", fontSize: "14px" }}>{dateFormatee}</p>
-                        </div>
-
-                        <div style={{ textAlign: "center", minWidth: "130px" }}>
-                          <div style={{ fontSize: "28px", fontWeight: "bold" }}>{element.score}</div>
-                          <div style={{ fontSize: "18px", fontWeight: "bold", marginTop: "5px", color: "#ea580c" }}>
-                            {element.pourcentage}%
-                          </div>
-                        </div>
+                {historique.length === 0 ? (
+                  <div className="center-t pad">
+                    <p>Aucun résultat enregistré pour le moment.</p>
+                    <button className="btn btn-p" onClick={ouvrirExercices}>
+                      Commencer un exercice
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="stats">
+                      <div className="stat">
+                        <b>{historique.length}</b>
+                        <span>Tentatives</span>
+                      </div>
+                      <div className="stat">
+                        <b>{moyenne !== null ? `${moyenne} %` : "—"}</b>
+                        <span>Moyenne</span>
+                      </div>
+                      <div className="stat">
+                        <b>{meilleur !== null ? `${meilleur} %` : "—"}</b>
+                        <span>Meilleur score</span>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            )}
 
-            <button type="button" onClick={allerAccueil} style={secondaryButtonStyle}>
-              ← Retour à l'accueil
-            </button>
-          </section>
-        )}
+                    <div className="row gap wrap mb">
+                      {[
+                        ["Tous", "Tous"],
+                        ["Exercices", "Exercices"],
+                        ["Examen", "Examens"],
+                      ].map(([valeur, libelle]) => (
+                        <button
+                          key={valeur}
+                          className={`btn btn-sm ${
+                            filtreHistorique === valeur ? "btn-p" : "btn-s"
+                          }`}
+                          onClick={() => setFiltreHistorique(valeur)}
+                        >
+                          {libelle}
+                        </button>
+                      ))}
+                    </div>
+
+                    {entrees.length === 0 ? (
+                      <p className="muted">Aucune entrée dans cette catégorie.</p>
+                    ) : (
+                      <div className="col gap">
+                        {entrees.map(({ element, index }) => {
+                          const p = obtenirPourcentage(element.resultat);
+                          const estExamen = element.type === "Examen";
+
+                          return (
+                            <div key={`${element.date}-${index}`} className="hist">
+                              <div className="row between wrap">
+                                <strong className="or">
+                                  {estExamen ? "Examen" : "Exercices"}
+                                </strong>
+                                <span className="muted small">
+                                  {new Date(element.date).toLocaleString("fr-FR")}
+                                </span>
+                              </div>
+
+                              <p className="flat">
+                                {estExamen ? (
+                                  <>
+                                    <strong>{texte(element.titre)}</strong> ·{" "}
+                                    {texte(element.classe)}
+                                  </>
+                                ) : (
+                                  <>
+                                    <strong>{texte(element.matiere)}</strong> ·{" "}
+                                    {texte(element.classe)}
+                                    {element.serie ? ` · ${texte(element.serie)}` : ""}
+                                  </>
+                                )}
+                              </p>
+
+                              <div className="row between wrap">
+                                {element.resultat ? (
+                                  <span
+                                    className="badge"
+                                    style={{
+                                      background:
+                                        p !== null ? couleurScore(p) : "var(--or)",
+                                      color: "#fff",
+                                    }}
+                                  >
+                                    {p !== null ? `${p} %` : "Disponible"}
+                                  </span>
+                                ) : (
+                                  <span />
+                                )}
+                                <button
+                                  className="btn btn-l"
+                                  onClick={() => supprimerEntreeHistorique(index)}
+                                >
+                                  Supprimer
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            );
+          })()}
       </main>
 
-      <footer
-        style={{
-          marginTop: "40px",
-          padding: "25px",
-          textAlign: "center",
-          backgroundColor: "#1f2937",
-          color: "white",
-        }}
-      >
-        <p style={{ margin: 0 }}>X_Exam — Avec X_Exam, réussir votre examen.</p>
+      <footer className="foot">
+        <div className="wrap">
+          © {new Date().getFullYear()} X_Exam — Plateforme d'exercices et d'examens
+        </div>
       </footer>
     </div>
   );
 }
 
-const buttonStyle = {
-  padding: "10px 16px",
-  border: "none",
-  borderRadius: "8px",
-  cursor: "pointer",
-  backgroundColor: "white",
-  color: "#1f2937",
-};
+/* ------------------------------------------------------------------ */
+/* Feuille de style                                                    */
+/* ------------------------------------------------------------------ */
 
-const primaryButtonStyle = {
-  padding: "12px 20px",
-  border: "none",
-  borderRadius: "8px",
-  cursor: "pointer",
-  backgroundColor: "#f97316",
-  color: "white",
-  fontWeight: "bold",
-};
+const STYLES = `
+.xe{
+  --or:#2f5f9e; --or-d:#1f457a; --or-l:#eef4fb; --or-b:#bcd3ee;
+  --tx:#10243e; --mu:#5b6b7f; --bd:#dbe4ee; --bg:#f4f8fc;
+  --ok:#15803d; --ok-l:#ecfdf3; --ko:#b91c1c; --ko-l:#fef2f2;
+  --ombre:0 6px 24px rgba(16,36,62,.07);
+  --ombre-h:0 12px 32px rgba(16,36,62,.13);
+  min-height:100vh; display:flex; flex-direction:column;
+  position:relative; isolation:isolate;
+  background:linear-gradient(160deg,#f7faff 0%,#eaf1fa 55%,#e0eaf7 100%);
+  background-attachment:fixed; color:var(--tx);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  font-size:16px; line-height:1.55;
+  -webkit-font-smoothing:antialiased;
+}
+.xe *,.xe *::before,.xe *::after{box-sizing:border-box}
+.xe button{font:inherit}
 
-const secondaryButtonStyle = {
-  padding: "12px 20px",
-  border: "1px solid #fdba74",
-  borderRadius: "8px",
-  cursor: "pointer",
-  backgroundColor: "white",
-  color: "#c2410c",
-};
+/* ---- Arrière-plan « Monsieur X » ---- */
+.xe .bg-x{
+  position:fixed; inset:0; z-index:0; pointer-events:none;
+  overflow:hidden; user-select:none; contain:paint;
+}
+.xe .bg-x::before{
+  content:""; position:absolute; inset:-30%;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='170'><text x='50%25' y='50%25' text-anchor='middle' dominant-baseline='middle' font-family='Georgia,serif' font-style='italic' font-weight='700' font-size='26' fill='%232f5f9e' fill-opacity='0.055' transform='rotate(-22 150 85)'>Monsieur X</text></svg>");
+  background-size:300px 170px;
+  background-position:center;
+}
+.xe .bg-x-grand{
+  position:absolute; top:50%; left:50%;
+  transform:translate(-50%,-50%) rotate(-12deg);
+  font-family:Georgia,"Times New Roman",serif; font-style:italic; font-weight:800;
+  font-size:clamp(64px,16vw,220px); letter-spacing:-.045em; white-space:nowrap;
+  color:var(--or); opacity:.085;
+  text-shadow:0 8px 35px rgba(47,95,158,.07);
+}
+.xe .head,.xe .main,.xe .foot{position:relative; z-index:1}
 
-const dangerButtonStyle = {
-  padding: "12px 20px",
-  border: "none",
-  borderRadius: "8px",
-  cursor: "pointer",
-  backgroundColor: "#dc2626",
-  color: "white",
-  fontWeight: "bold",
-};
+.xe .wrap{width:100%; max-width:1140px; margin:0 auto; padding:0 20px}
+.xe .main{flex:1; padding-top:28px; padding-bottom:56px; animation:xe-apparition .35s ease both}
+@keyframes xe-apparition{from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:none}}
 
-const backButtonStyle = {
-  padding: "10px 16px",
-  border: "1px solid #fdba74",
-  borderRadius: "8px",
-  cursor: "pointer",
-  backgroundColor: "white",
-  color: "#c2410c",
-  marginBottom: "20px",
-};
+/* ---- En-tête ---- */
+.xe .head{position:sticky; top:0; z-index:50; background:rgba(255,255,255,.88); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); border-bottom:1px solid var(--bd); box-shadow:0 2px 14px rgba(16,36,62,.05)}
+.xe .head::after{content:""; position:absolute; left:0; right:0; bottom:-1px; height:3px; background:linear-gradient(90deg,var(--or-d),var(--or),#6ea0dc)}
+.xe .head-in{display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; padding-top:12px; padding-bottom:12px}
+.xe .logo{border:0; background:none; cursor:pointer; padding:0; font-size:23px; font-weight:800; letter-spacing:-.02em; background:linear-gradient(135deg,var(--or-d),var(--or) 60%,#6ea0dc); -webkit-background-clip:text; background-clip:text; color:transparent; -webkit-text-fill-color:transparent}
+.xe .nav{display:flex; align-items:center; gap:4px; flex-wrap:wrap}
+.xe .nav-b{border:0; background:none; cursor:pointer; padding:8px 13px; border-radius:8px; color:var(--mu); font-size:15px; font-weight:500; transition:background .15s,color .15s}
+.xe .nav-b:hover{background:var(--or-l); color:var(--or-d)}
+.xe .nav-b.on{color:var(--or-d); background:var(--or-l); font-weight:600; box-shadow:inset 0 -2px 0 var(--or)}
+.xe .sep{width:1px; height:22px; background:var(--bd); margin:0 8px}
+.xe .who{max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; color:var(--mu); padding:0 8px}
 
-const choiceButtonStyle = {
-  padding: "25px 20px",
-  border: "1px solid #fed7aa",
-  borderRadius: "12px",
-  cursor: "pointer",
-  backgroundColor: "white",
-  color: "#9a3412",
-  fontSize: "18px",
-  fontWeight: "bold",
-};
+/* ---- Boutons ---- */
+.xe .btn{display:inline-flex; align-items:center; justify-content:center; gap:6px; border:1px solid transparent; border-radius:10px; padding:10px 18px; font-size:15px; font-weight:600; cursor:pointer; transition:background .15s,border-color .15s,color .15s,transform .15s,box-shadow .15s}
+.xe .btn:focus-visible,.xe .nav-b:focus-visible,.xe .opt:focus-visible,.xe .logo:focus-visible{outline:2px solid var(--or); outline-offset:2px}
+.xe .btn:disabled{opacity:.45; cursor:not-allowed}
+.xe .btn-p{background:linear-gradient(135deg,var(--or),var(--or-d)); color:#fff; box-shadow:0 4px 14px rgba(47,95,158,.30)}
+.xe .btn-p:hover:not(:disabled){transform:translateY(-1px); box-shadow:0 8px 20px rgba(47,95,158,.38)}
+.xe .btn-p:active:not(:disabled){transform:translateY(0)}
+.xe .btn-s{background:#fff; color:var(--or-d); border-color:var(--or-b)}
+.xe .btn-s:hover:not(:disabled){background:var(--or-l); border-color:var(--or); transform:translateY(-1px)}
+.xe .btn-d{background:#fff; color:var(--ko); border-color:#f3c5c5}
+.xe .btn-d:hover:not(:disabled){background:var(--ko-l)}
+.xe .btn-l{background:none; color:var(--or-d); padding:8px 4px}
+.xe .btn-l:hover:not(:disabled){text-decoration:underline}
+.xe .btn-sm{padding:7px 14px; font-size:14px}
+.xe .btn-lg{padding:13px 26px; font-size:16px}
 
-const optionButtonStyle = {
-  padding: "16px",
-  border: "2px solid #d1d5db",
-  borderRadius: "10px",
-  cursor: "pointer",
-  textAlign: "left",
-  fontSize: "16px",
-};
+/* ---- Cartes et titres ---- */
+.xe .card{background:rgba(255,255,255,.93); border:1px solid var(--bd); border-radius:16px; padding:26px; box-shadow:var(--ombre)}
+.xe .card.narrow{max-width:720px; margin:0 auto}
+.xe .exam{display:flex; flex-direction:column}
+.xe .h1{font-size:28px; line-height:1.2; margin:0 0 6px; letter-spacing:-.02em}
+.xe .h2{font-size:20px; line-height:1.3; margin:0 0 10px}
+.xe .flat{margin:0}
+.xe .eyebrow{margin:0 0 4px; font-size:13px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--or)}
+.xe .muted{color:var(--mu)}
+.xe .small{font-size:14px}
+.xe .or{color:var(--or-d)}
+.xe .center-t{text-align:center}
+.xe .pad{padding:24px}
+.xe .mt{margin-top:20px}
+.xe .mb{margin-bottom:16px}
+.xe .row{display:flex; align-items:center}
+.xe .row.between{justify-content:space-between}
+.xe .row.center{justify-content:center}
+.xe .row.wrap{flex-wrap:wrap}
+.xe .row.gap,.xe .col.gap{gap:10px}
+.xe .col{display:flex; flex-direction:column}
 
-const inputStyle = {
-  width: "100%",
-  boxSizing: "border-box",
-  padding: "12px",
-  border: "1px solid #fdba74",
-  borderRadius: "8px",
-  fontSize: "16px",
-  backgroundColor: "white",
-  outline: "none",
-  marginBottom: "15px",
-};
+/* ---- Accueil ---- */
+.xe .hero{position:relative; overflow:hidden; background:linear-gradient(135deg,rgba(255,255,255,.96) 0%,rgba(238,244,251,.94) 100%); border:1px solid var(--bd); border-left:6px solid var(--or); border-radius:18px; padding:48px 38px; box-shadow:var(--ombre-h)}
+.xe .hero::after{content:""; position:absolute; right:-70px; top:-70px; width:240px; height:240px; border-radius:50%; background:radial-gradient(circle,rgba(47,95,158,.16),transparent 70%); pointer-events:none}
+.xe .hero h1{margin:0 0 12px; font-size:40px; line-height:1.15; letter-spacing:-.03em; max-width:640px}
+.xe .hero p{margin:0 0 26px; max-width:620px; color:var(--mu); font-size:18px}
 
-const labelStyle = {
-  display: "block",
-  fontWeight: "bold",
-  marginBottom: "8px",
-  marginTop: "15px",
-};
+/* ---- Formulaires ---- */
+.xe .form{display:flex; flex-direction:column; gap:16px; margin-top:12px}
+.xe .field{display:flex; flex-direction:column; gap:6px}
+.xe .field label{font-size:14px; font-weight:600}
+.xe .inp{width:100%; padding:11px 13px; border:1px solid #c7d3e1; border-radius:10px; background:#fff; color:var(--tx); font:inherit; font-size:15px; transition:border-color .15s,box-shadow .15s}
+.xe .inp:hover{border-color:#a9bbd1}
+.xe .inp:focus{outline:none; border-color:var(--or); box-shadow:0 0 0 4px rgba(47,95,158,.16)}
+.xe textarea.inp{resize:vertical}
+.xe .check{display:flex; align-items:center; gap:10px; cursor:pointer; font-size:15px}
+.xe .check input{width:18px; height:18px; accent-color:var(--or); cursor:pointer}
+.xe .filters{display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-top:16px}
 
-const errorBoxStyle = {
-  padding: "12px",
-  borderRadius: "8px",
-  backgroundColor: "#fee2e2",
-  color: "#991b1b",
-  border: "1px solid #fca5a5",
-};
+/* ---- Messages ---- */
+.xe .alert{border-radius:10px; padding:12px 14px; margin:0 0 16px; font-size:15px; border:1px solid}
+.xe .alert.err{background:var(--ko-l); color:var(--ko); border-color:#f3c5c5}
+.xe .alert.ok{background:var(--ok-l); color:var(--ok); border-color:#b7e4c7}
+.xe .info{background:var(--or-l); border:1px solid var(--or-b); border-radius:10px; padding:12px 14px; margin-bottom:16px; font-size:15px}
 
-const cardStyle = {
-  backgroundColor: "white",
-  borderRadius: "12px",
-  padding: "25px",
-  marginBottom: "20px",
-  boxShadow: "0 2px 8px rgba(0, 0, 0, 0.08)",
-};
+.xe .grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:18px}
+.xe .tag{display:inline-block; padding:2px 11px; border-radius:999px; background:var(--or-l); color:var(--or-d); font-size:13px; font-weight:600; border:1px solid var(--or-b)}
 
-const gridStyle = {
-  display: "grid",
-  gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-  gap: "15px",
-  marginTop: "20px",
-};
+/* ---- Consigne et questionnaire ---- */
+.xe .consigne{margin:20px 0; padding:16px 18px; background:linear-gradient(135deg,var(--or-l),#fff); border:1px solid var(--or-b); border-left:5px solid var(--or); border-radius:10px}
+.xe .consigne strong{display:block; margin-bottom:4px; color:var(--or-d); text-transform:uppercase; font-size:13px; letter-spacing:.06em}
+.xe .consigne p{margin:0; font-weight:600}
+.xe .rappel{font-size:13px; color:var(--or-d); background:var(--or-l); border-radius:8px; padding:6px 10px; margin:0 0 16px}
 
-const statCardStyle = {
-  backgroundColor: "white",
-  borderRadius: "12px",
-  padding: "22px",
-  textAlign: "center",
-  boxShadow: "0 2px 8px rgba(0, 0, 0, 0.08)",
-};
+.xe .prog{height:8px; background:#e3ebf4; border-radius:999px; overflow:hidden; margin-top:14px}
+.xe .prog span{display:block; height:100%; background:linear-gradient(90deg,var(--or),#6ea0dc); border-radius:999px; transition:width .3s ease}
+.xe .enonce{font-size:19px; font-weight:600; line-height:1.5; margin:8px 0 18px}
+.xe .small-enonce{font-size:16px; margin:10px 0}
 
-const statIconStyle = {
-  fontSize: "28px",
-  marginBottom: "8px",
-};
+.xe .opt{display:flex; align-items:flex-start; gap:12px; width:100%; text-align:left; padding:13px 14px; margin-bottom:10px; background:#fff; color:var(--tx); border:1px solid var(--bd); border-radius:12px; font-size:16px; cursor:pointer; transition:border-color .15s,background .15s,transform .15s,box-shadow .15s}
+.xe .opt:hover:not(:disabled){border-color:var(--or); background:var(--or-l); transform:translateX(3px); box-shadow:0 4px 12px rgba(47,95,158,.10)}
+.xe .opt:disabled{cursor:default; color:var(--tx)}
+.xe .opt .lt{flex:none; width:30px; height:30px; display:grid; place-items:center; border-radius:8px; background:#e8eff7; font-weight:700; font-size:14px; transition:background .15s,color .15s}
+.xe .opt.sel{border:2px solid var(--or); background:var(--or-l); padding:12px 13px}
+.xe .opt.sel .lt{background:var(--or); color:#fff}
 
-const statNumberStyle = {
-  fontSize: "28px",
-  fontWeight: "bold",
-  marginBottom: "5px",
-  color: "#281d18",
-};
+/* ---- Résultats et corrections ---- */
+.xe .score-box{text-align:center; padding:12px 0 8px}
+.xe .score{font-size:56px; font-weight:800; letter-spacing:-.03em; line-height:1.1}
+.xe .corrections{margin-top:28px; border-top:1px solid var(--bd); padding-top:22px}
+.xe .corr{border:1px solid var(--bd); border-left:5px solid #c0cddc; border-radius:12px; padding:16px 18px; margin-bottom:14px; background:#fff; transition:box-shadow .15s}
+.xe .corr:hover{box-shadow:var(--ombre)}
+.xe .corr.juste{border-left-color:var(--ok)}
+.xe .corr.faux{border-left-color:var(--ko)}
+.xe .badge{display:inline-block; padding:3px 12px; border-radius:999px; font-size:13px; font-weight:700}
+.xe .badge.ok{background:var(--ok-l); color:var(--ok)}
+.xe .badge.ko{background:var(--ko-l); color:var(--ko)}
+.xe .dl{display:grid; grid-template-columns:150px 1fr; gap:8px 14px; margin:0}
+.xe .dl dt{color:var(--mu); font-size:14px; font-weight:600}
+.xe .dl dd{margin:0}
 
-const statLabelStyle = {
-  color: "#6b7280",
-  fontSize: "14px",
-};
+/* ---- Statistiques et historique ---- */
+.xe .stats{display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin:20px 0}
+.xe .stat{border:1px solid var(--bd); border-radius:12px; padding:16px 14px; text-align:center; background:linear-gradient(180deg,#fff,var(--bg)); transition:transform .15s,box-shadow .15s}
+.xe .stat:hover{transform:translateY(-2px); box-shadow:var(--ombre)}
+.xe .stat b{display:block; font-size:28px; color:var(--or-d)}
+.xe .stat span{color:var(--mu); font-size:14px}
+.xe .hist{border:1px solid var(--bd); border-radius:12px; padding:14px 16px; background:#fff; transition:box-shadow .15s,border-color .15s}
+.xe .hist:hover{box-shadow:var(--ombre); border-color:var(--or-b)}
 
-const classBadgeStyle = {
-  display: "inline-block",
-  padding: "8px 14px",
-  borderRadius: "20px",
-  backgroundColor: "#ffedd5",
-  color: "#c2410c",
-  fontWeight: "bold",
-  fontSize: "14px",
-};
+/* ---- Pied de page ---- */
+.xe .foot{border-top:1px solid var(--bd); background:rgba(255,255,255,.88); padding:20px 0; text-align:center; color:var(--mu); font-size:14px}
+
+@media (max-width:640px){
+  .xe .hero{padding:28px 20px}
+  .xe .hero h1{font-size:28px}
+  .xe .card{padding:20px 16px}
+  .xe .dl{grid-template-columns:1fr; gap:2px}
+  .xe .dl dd{margin-bottom:8px}
+  .xe .sep{display:none}
+  .xe .bg-x-grand{font-size:22vw}
+}
+
+@media (prefers-reduced-motion:reduce){
+  .xe *,.xe *::before,.xe *::after{animation:none !important; transition:none !important}
+}
+`;
 
 export default App;

@@ -6,7 +6,8 @@ from database.database import SessionLocal
 from app.schemas.reponse import (
     ReponseCreate,
     ReponseResponse,
-    ReponseVisiteurResponse
+    ReponseVisiteurResponse,
+    ReponsesExamenCreate
 )
 
 from app.services.reponse_service import (
@@ -47,8 +48,6 @@ def repondre_question(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    # Seul un élève connecté peut utiliser
-    # cette route.
     if current_user.role != "eleve":
         raise HTTPException(
             status_code=403,
@@ -79,28 +78,28 @@ def repondre_question(
 
 
 # =========================================================
-# VISITEUR SANS COMPTE
+# EXAMEN VISITEUR SANS COMPTE
 # =========================================================
 
 @router.post(
     "/visiteur",
     response_model=ReponseVisiteurResponse
 )
-def repondre_question_visiteur(
-    reponse: ReponseCreate,
+def corriger_examen_visiteur(
+    reponses_examen: ReponsesExamenCreate,
     db: Session = Depends(get_db)
 ):
     try:
         resultat = create_reponse_visiteur(
             db=db,
-            question_id=reponse.question_id,
-            reponse=reponse.reponse
+            examen_id=reponses_examen.examen_id,
+            reponses=reponses_examen.reponses
         )
 
         if resultat is None:
             raise HTTPException(
                 status_code=404,
-                detail="Question introuvable"
+                detail="Examen introuvable"
             )
 
         return resultat
