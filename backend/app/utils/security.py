@@ -15,10 +15,17 @@ pwd_context = CryptContext(
 )
 
 
-SECRET_KEY = os.getenv(
-    "SECRET_KEY",
-    "x_exam_secret_key_2026"
-)
+SECRET_KEY = os.getenv("SECRET_KEY")
+
+if not SECRET_KEY:
+    # En production (Render définit la variable RENDER), on refuse de démarrer
+    # avec une clé par défaut publique : n'importe qui pourrait forger des tokens.
+    if os.getenv("RENDER"):
+        raise RuntimeError(
+            "SECRET_KEY manquante : définissez-la dans les variables "
+            "d'environnement Render."
+        )
+    SECRET_KEY = "cle_de_developpement_locale_uniquement"
 
 ALGORITHM = "HS256"
 
